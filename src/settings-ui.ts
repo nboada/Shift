@@ -653,14 +653,14 @@ const render: Record<string, () => string> = {
       "In-app messages",
       row(
         "Toast duration",
-        select("notifications.toastSeconds", [
-          [0, "Automatic"],
-          [4, "4 seconds"],
-          [8, "8 seconds"],
-          [15, "15 seconds"],
-          [30, "30 seconds"],
+        segmented("notifications.toastDuration", [
+          [0, "Off"],
+          [3, "3s"],
+          [5, "5s"],
+          [10, "10s"],
+          [15, "15s"],
         ]),
-        "How long confirmations with Undo stay on screen; other messages stay half as long, and hovering keeps any of them up. Set the Undo send window in Composer.",
+        'How long messages like "Archived" stay on screen; hovering keeps them up. Off still shows errors. Set the Undo send window in Composer.',
       ),
     ) +
     group(

@@ -5,7 +5,7 @@ export type ToastOptions = {
   /** One button next to the message (Undo, Restart), with its shortcut if it has one. It closes the toast before
    * running, and a thin line drains along the bottom while it's still on offer. */
   action?: { label: string; run: () => void; key?: string };
-  /** How long it stays up (`toastMs` by default). Hovering pauses the countdown. */
+  /** How long it stays up (`toastMs` by default, and shown even when toasts are Off). Hovering pauses the countdown. */
   ms?: number;
   /** A hard deadline (Undo send): the toast closes then, hovered or not, and its button stops working. */
   expiresAt?: number;
@@ -35,15 +35,20 @@ function leave(el: HTMLElement) {
   );
 }
 
-/** `seconds`: Settings → Notifications → "Toast duration", 0 for automatic. Toasts without a button stay half as long. */
-export const toastMs = (withAction: boolean, seconds = settings.notifications.toastSeconds) =>
-  seconds ? (withAction ? seconds * 1000 : Math.max(4000, seconds * 500)) : withAction ? 8000 : 4000;
+/** Settings → Notifications → "Toast duration". `null` when it's Off, where only errors still show (for 5s). */
+export const toastMs = (error: boolean, seconds = settings.notifications.toastDuration) =>
+  seconds ? seconds * 1000 : error ? 5000 : null;
 
 /** The single toast at the bottom of the window. A new one replaces whatever is showing. */
 export function toast(
   msg: string,
-  { action, ms = toastMs(!!action), expiresAt, kind = "info", icon = KIND_ICONS[kind] }: ToastOptions = {},
+  { action, ms, expiresAt, kind = "info", icon = KIND_ICONS[kind] }: ToastOptions = {},
 ): Toast {
+  if (ms === undefined) {
+    const auto = toastMs(kind === "error");
+    if (auto === null && expiresAt === undefined) return { setMessage() {}, close() {}, open: false };
+    ms = auto ?? 0;
+  }
   current?.close();
 
   // A popover, so it opens in the top layer above any open modal (composer, sheets).

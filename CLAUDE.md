@@ -58,7 +58,7 @@ The repository is public (MIT), and so is anything ever pushed, pull-request bra
 - `attachments.ts`: file chips, icons and sizes for the reader and the composer.
 - `recipients.ts`: the recipient chips.
 - `palette-match.ts`: ⌘K ranking.
-- `toast.ts`: the one toast at the bottom of the window: `toast(msg, { action, ms, expiresAt, kind, icon })` returns a handle to update or close it. `ms` defaults to `toastMs`, from Settings → Notifications → Toast duration (toasts without a button stay half as long); `expiresAt` is a hard deadline that ignores hovering (Undo send). `kind` (`success`, `error`, `info`) picks the icon and its colour.
+- `toast.ts`: the one toast at the bottom of the window: `toast(msg, { action, ms, expiresAt, kind, icon })` returns a handle to update or close it. `ms` defaults to `toastMs`, from Settings → Notifications → Toast duration (Off shows only errors and toasts given their own `ms` or `expiresAt`); `expiresAt` is a hard deadline that ignores hovering (Undo send). `kind` (`success`, `error`, `info`) picks the icon and its colour.
 
 The keyboard handler skips single-key shortcuts while focus is in an `input`, `textarea` or `[contenteditable]`. Any new editable element needs to be covered by that check too. Icons are Tabler (the 300-weight webfont, `ti ti-*` classes). Render named icons with `iconHtml`/`iconClass` from `src/icons.ts`, which maps the older names still used in data.
 
