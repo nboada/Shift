@@ -297,11 +297,12 @@ pub fn is_not_found(e: &anyhow::Error) -> bool {
         .is_some_and(|e| e.status == 404)
 }
 
-/// Whether a failed call may work later as is: the network, a timeout, quota or a Gmail outage. Anything Gmail itself
-/// refused (a bad request, a missing thread) won't, and isn't worth retrying.
+/// Whether a failed call may work later as is: the network, a timeout, quota, a Gmail outage, or an access token
+/// Gmail stopped accepting (the sync loop gets a new one). Anything Gmail itself refused (a bad request, a missing
+/// thread) won't, and isn't worth retrying.
 pub fn is_transient(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ApiError>()
-        .is_none_or(|e| retryable(e.status, &e.body))
+        .is_none_or(|e| e.status == 401 || retryable(e.status, &e.body))
 }
 
 /// Gmail signals quota exhaustion as 429 or as 403 with a rateLimitExceeded reason.
@@ -823,6 +824,8 @@ mod tests {
         assert!(is_transient(&anyhow::anyhow!("connection refused")));
         assert!(is_transient(&api(503, "")));
         assert!(is_transient(&api(429, "")));
+        // A label change refused for an expired token must stay queued until the token is refreshed.
+        assert!(is_transient(&api(401, "")));
         assert!(!is_transient(&api(400, "invalid label")));
         assert!(!is_transient(&api(404, "")));
     }
