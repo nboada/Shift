@@ -129,7 +129,8 @@
 
   // Every link opens in the browser, never inside the frame: HTML links, image-map areas and SVG links alike.
   doc.addEventListener("click", (e) => {
-    const a = e.target.closest?.("a, area");
+    // Any element with an href: some (MathML, SVG) follow it in the frame otherwise.
+    const a = e.target.closest?.("a, area, [href]");
     if (!a) return;
     e.preventDefault();
     const raw = a.getAttribute("href") ?? a.getAttributeNS("http://www.w3.org/1999/xlink", "href") ?? "";

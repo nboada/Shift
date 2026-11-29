@@ -209,6 +209,8 @@ export function cleanEmail(html: string): { html: string; remote: boolean } {
       "frame",
       "object",
       "embed",
+      // MathML elements follow an href on click in WebKit, inside the frame.
+      "math",
     ],
   });
   const doc = new DOMParser().parseFromString(clean, "text/html");
@@ -241,7 +243,7 @@ export function mountEmail(
   // Hidden until it reports its height, so the default 150px frame and the sender's raw fonts never show.
   frame.classList.add("loading");
   frame.srcdoc =
-    `<meta http-equiv="Content-Security-Policy" content="${csp}"><script defer src="${script}"${
+    `<meta http-equiv="Content-Security-Policy" content="${csp}"><meta http-equiv="x-dns-prefetch-control" content="off"><script defer src="${script}"${
       settings.appearance.uniformEmailFont ? ` data-even="${esc(String(settings.appearance.emailTextSize))}"` : ""
     }${fit ? ' data-fit="1"' : ""}></script>` +
     EMAIL_CSS +
