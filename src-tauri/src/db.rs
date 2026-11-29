@@ -523,14 +523,20 @@ pub fn change_labels(
     remove: &[String],
 ) -> Result<()> {
     let tx = conn.transaction()?;
+    apply_labels(&tx, thread, add, remove)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn apply_labels(conn: &Connection, thread: &str, add: &[String], remove: &[String]) -> Result<()> {
     for l in add {
-        tx.execute(
+        conn.execute(
             "INSERT OR IGNORE INTO thread_labels (label_id, thread_id) VALUES (?1, ?2)",
             [l, thread],
         )?;
     }
     for l in remove {
-        tx.execute(
+        conn.execute(
             "DELETE FROM thread_labels WHERE label_id = ?1 AND thread_id = ?2",
             [l, thread],
         )?;
@@ -538,12 +544,37 @@ pub fn change_labels(
     // A local action moves the whole conversation, so Trash or Spam in or out decides whether it's live.
     let binned = |ls: &[String]| ls.iter().any(|l| l == "TRASH" || l == "SPAM");
     if binned(add) {
-        tx.execute("UPDATE threads SET live = 0 WHERE id = ?1", [thread])?;
+        conn.execute("UPDATE threads SET live = 0 WHERE id = ?1", [thread])?;
     } else if binned(remove) {
-        tx.execute("UPDATE threads SET live = 1 WHERE id = ?1", [thread])?;
+        conn.execute("UPDATE threads SET live = 1 WHERE id = ?1", [thread])?;
+    }
+
+    Ok(())
+}
+
+/// The cache and its replay log commit together, including every thread in a bulk action.
+pub fn stage_changes(
+    conn: &mut Connection,
+    ids: &[String],
+    add: &[String],
+    remove: &[String],
+    trash: bool,
+    demo: bool,
+) -> Result<Vec<(i64, String)>> {
+    let tx = conn.transaction()?;
+    let mut ready = Vec::new();
+    for id in ids {
+        apply_labels(&tx, id, add, remove)?;
+        if !demo {
+            let behind = has_pending(&tx, id);
+            let seq = add_pending(&tx, id, add, remove, trash)?;
+            if !behind {
+                ready.push((seq, id.clone()));
+            }
+        }
     }
     tx.commit()?;
-    Ok(())
+    Ok(ready)
 }
 
 #[derive(Serialize)]
@@ -1260,6 +1291,28 @@ mod tests {
         );
         drop(c);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_bulk_change_rolls_back_if_its_replay_record_cannot_be_written() {
+        let mut c = open(std::path::Path::new(":memory:")).unwrap();
+        for id in ["a", "b"] {
+            upsert_thread(&mut c, &thread(id, &["INBOX"], "1"), false).unwrap();
+        }
+        c.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON pending_ops WHEN NEW.thread_id='b' BEGIN SELECT RAISE(ABORT,'disk error'); END;").unwrap();
+        assert!(
+            stage_changes(
+                &mut c,
+                &["a".into(), "b".into()],
+                &[],
+                &["INBOX".into()],
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(pending_ops(&c).unwrap().is_empty());
+        assert_eq!(threads(&c, Some("INBOX")).unwrap().len(), 2);
     }
 
     #[test]

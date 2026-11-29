@@ -1943,14 +1943,7 @@ async fn modify(
     remove: Vec<String>,
     trash: bool,
 ) -> R<()> {
-    let a = s.account(&account)?;
-    let _order = a.changes.lock().await;
-    db::change_labels(&mut a.db(), &id, &add, &remove)?;
-    let _ = app.emit(CHANGED, ());
-    if s.demo {
-        return Ok(());
-    }
-    Ok(push_change(&app, &s, &a, &id, &add, &remove, trash).await?)
+    modify_many(app, s, account, vec![id], add, remove, trash).await
 }
 
 /// Sends one thread's local change to Gmail. Offline (or behind a change still waiting) it waits in `pending_ops`
@@ -1967,6 +1960,23 @@ async fn push_change(
     let Some(seq) = queue_change(a, id, add, remove, trash)? else {
         return Ok(());
     };
+    push_queued(app, s, a, id, seq, add, remove, trash).await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the same label operation also needs its durable sequence number"
+)]
+async fn push_queued(
+    app: &AppHandle,
+    s: &State,
+    a: &Account,
+    id: &str,
+    seq: i64,
+    add: &[String],
+    remove: &[String],
+    trash: bool,
+) -> anyhow::Result<()> {
     if let Some(cfg) = &a.imap {
         return push_imap(app, a, cfg, &[(seq, id.to_string())], add, remove, trash).await;
     }
@@ -2105,43 +2115,24 @@ async fn modify_many(
 ) -> R<()> {
     let a = s.account(&account)?;
     let _order = a.changes.lock().await;
-    for id in &ids {
-        db::change_labels(&mut a.db(), id, &add, &remove)?;
-    }
+    let jobs = db::stage_changes(&mut a.db(), &ids, &add, &remove, trash, s.demo)?;
     let _ = app.emit(CHANGED, ());
-    if s.demo {
+    if jobs.is_empty() {
         return Ok(());
     }
     if let Some(cfg) = &a.imap {
-        let mut jobs = Vec::new();
-        for id in ids {
-            if let Some(seq) = queue_change(&a, &id, &add, &remove, trash)? {
-                jobs.push((seq, id));
-            }
-        }
         return Ok(push_imap(&app, &a, cfg, &jobs, &add, &remove, trash).await?);
     }
-    let (waiting, now): (Vec<String>, Vec<String>) =
-        ids.into_iter().partition(|id| db::has_pending(&a.db(), id));
-    if trash || remove.iter().any(|l| l == "TRASH") || now.len() < 2 {
+    if trash || remove.iter().any(|l| l == "TRASH") || jobs.len() < 2 {
         let mut failed = None;
-        for id in waiting.iter().chain(&now) {
-            if let Err(e) = push_change(&app, &s, &a, id, &add, &remove, trash).await {
+        for (seq, id) in jobs {
+            if let Err(e) = push_queued(&app, &s, &a, &id, seq, &add, &remove, trash).await {
                 failed.get_or_insert(e);
             }
         }
         return failed.map_or(Ok(()), |e| Err(e.into()));
     }
-    for id in &waiting {
-        db::add_pending(&a.db(), id, &add, &remove, false)?;
-    }
-    // Queued before the batch goes out, as in `push_change`: a quit mid-request leaves them for the next sync.
-    let seqs = {
-        let c = a.db();
-        now.iter()
-            .map(|id| db::add_pending(&c, id, &add, &remove, false))
-            .collect::<anyhow::Result<Vec<i64>>>()?
-    };
+    let (seqs, now): (Vec<_>, Vec<_>) = jobs.into_iter().unzip();
     let done = || {
         let c = a.db();
         seqs.iter().try_for_each(|&seq| db::done_pending(&c, seq))
