@@ -132,6 +132,29 @@ mod tests {
     }
 
     #[test]
+    fn draft_lookup_follows_pages_until_the_conversation_is_found() {
+        run(async {
+            let fake = start(|r, _| {
+                if r.path.contains("pageToken=older") {
+                    ok(
+                        serde_json::json!({"drafts":[{"id":"d","message":{"id":"m","threadId":"t"}}]}),
+                    )
+                } else {
+                    ok(serde_json::json!({"nextPageToken":"older"}))
+                }
+            });
+            let http = reqwest::Client::new();
+            let gmail = Gmail {
+                http: &http,
+                token: "t",
+            };
+            assert_eq!(gmail.draft_in_thread("t").await.unwrap().unwrap().id, "d");
+            assert!(gmail.draft_in_thread("absent").await.unwrap().is_none());
+            assert_eq!(fake.requests().len(), 4);
+        });
+    }
+
+    #[test]
     fn fetches_a_body_gmail_stored_apart() {
         run(async {
             let html = base64::engine::general_purpose::URL_SAFE.encode("<p>long newsletter</p>");

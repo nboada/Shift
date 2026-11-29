@@ -402,18 +402,33 @@ impl Gmail<'_> {
         Ok(r.message.header("Bcc"))
     }
 
-    /// The account's drafts, newest first.
-    // shortcut: first 500 only, enough for a person's Drafts; page with nextPageToken if someone has more.
-    pub async fn drafts(&self) -> Result<Vec<DraftRef>> {
+    pub async fn draft_in_thread(&self, thread: &str) -> Result<Option<DraftRef>> {
         #[derive(Deserialize)]
-        struct R {
+        #[serde(rename_all = "camelCase")]
+        struct Page {
             #[serde(default)]
             drafts: Vec<DraftRef>,
+            next_page_token: Option<String>,
         }
-        Ok(self
-            .get::<R>("/drafts", &[("maxResults", "500")])
-            .await?
-            .drafts)
+        let mut token = None::<String>;
+        loop {
+            let mut query = vec![("maxResults", "500")];
+            if let Some(t) = token.as_deref() {
+                query.push(("pageToken", t));
+            }
+            let page: Page = self.get("/drafts", &query).await?;
+            if let Some(draft) = page
+                .drafts
+                .into_iter()
+                .find(|d| d.message.thread_id == thread)
+            {
+                return Ok(Some(draft));
+            }
+            token = page.next_page_token.filter(|t| !t.is_empty());
+            if token.is_none() {
+                return Ok(None);
+            }
+        }
     }
 
     pub async fn labels(&self) -> Result<Vec<Label>> {

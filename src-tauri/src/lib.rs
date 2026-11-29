@@ -2626,12 +2626,7 @@ async fn find_draft(
         http: &s.http,
         token: &token,
     };
-    let Some(d) = g
-        .drafts()
-        .await?
-        .into_iter()
-        .find(|d| d.message.thread_id == thread)
-    else {
+    let Some(d) = g.draft_in_thread(&thread).await? else {
         return Ok(None);
     };
     let bcc = g.draft_bcc(&d.id).await?;
