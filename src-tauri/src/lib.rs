@@ -259,6 +259,32 @@ fn migrate_single_account(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Undoes local changes Gmail didn't take: the threads are fetched as Gmail has them, and those that can't be
+/// (offline, or no token) wait in the backfill queue, so the cache never keeps a change Gmail never saw.
+async fn restore_threads(app: &AppHandle, a: &Account, g: Option<&Gmail<'_>>, ids: Vec<String>) {
+    let failed: Vec<String> = match g {
+        Some(g) => {
+            let jobs = ids
+                .into_iter()
+                .map(|id| {
+                    let full = db::is_full(&a.db(), &id);
+                    (id, full)
+                })
+                .collect();
+            fetch(app, a, g, jobs)
+                .await
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        }
+        None => ids,
+    };
+    if !failed.is_empty() {
+        let _ = enqueue(a, failed);
+    }
+    let _ = app.emit(CHANGED, ());
+}
+
 /// Fetches every thread, then reports the first failure so the caller doesn't advance the history cursor past it.
 async fn fetch_threads(
     app: &AppHandle,
@@ -302,7 +328,8 @@ async fn prefetch_bodies(
 const METADATA_COST: i64 = 40;
 const FULL_COST: i64 = 120;
 
-/// Quota units one sync tick may spend on background fetching, scaled to how often ticks run.
+/// Quota units one sync tick may spend on background fetching, scaled to how often ticks run, but never more than a
+/// minute's worth: a tick spends its budget within seconds, and Gmail's limit is per minute.
 fn tick_budget(interval_secs: u64) -> i64 {
     6000 * 6 / 10 * interval_secs.min(60) as i64 / 60
 }
@@ -408,8 +435,9 @@ fn notify_new_mail(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
         };
         let mail = db::new_mail(&c, since)?;
         // Advanced past filtered-out mail too, so turning "only people" off later doesn't replay it.
+        // Never past now: one email dated in the future would otherwise silence every notification until then.
         if let Some(latest) = mail.iter().map(|m| m.date).max() {
-            db::set_meta(&c, "notified_at", &latest.to_string())?;
+            db::set_meta(&c, "notified_at", &latest.min(now_ms()).to_string())?;
         }
         mail
     };
@@ -604,8 +632,10 @@ fn enqueue(a: &Account, ids: Vec<String>) -> anyhow::Result<()> {
         .map(|j| serde_json::from_str(&j))
         .transpose()?
         .unwrap_or_default();
+    // A set, not `queue.contains`: a big history burst onto a long queue was quadratic.
+    let mut queued: std::collections::HashSet<String> = queue.iter().cloned().collect();
     for id in ids {
-        if !queue.contains(&id) {
+        if queued.insert(id.clone()) {
             queue.push(id);
         }
     }
@@ -645,15 +675,23 @@ async fn backfill(
     // move it to its own table if huge mailboxes make the first sync slow.
     let rest = &queue[take..];
     let failed = fetch(app, a, g, jobs).await;
+    let fetched = take - failed.len();
     let mut next: Vec<String> = rest.to_vec();
-    next.extend(failed.into_iter().map(|(id, _)| id));
+    // Only what may work later goes back in the queue: a thread Gmail refuses (or that won't parse) would otherwise
+    // come round forever, holding body prefetch back.
+    next.extend(
+        failed
+            .into_iter()
+            .filter(|(_, e)| gmail::is_transient(e))
+            .map(|(id, _)| id),
+    );
     let c = a.db();
     if next.is_empty() {
         db::delete_meta(&c, "backfill")?;
     } else {
         db::set_meta(&c, "backfill", &serde_json::to_string(&next)?)?;
     }
-    Ok((take, spent))
+    Ok((fetched, spent))
 }
 
 async fn sync_account(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
@@ -693,9 +731,13 @@ async fn sync_account(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
                         .map(|id| db::thread_date(&c, id))
                         .collect::<anyhow::Result<Vec<_>>>()?
                 };
-                if let Some((_, error)) = fetch(app, a, &g, jobs).await.into_iter().next() {
-                    return Err(error);
+                let mut failed = fetch(app, a, &g, jobs).await;
+                // An expired token: refresh it and replay this history (sync_all). Anything else that failed is
+                // fetched again from the backfill queue, so one bad thread can't hold the cursor back every tick.
+                if let Some(i) = failed.iter().position(|(_, e)| gmail::is_unauthorized(e)) {
+                    return Err(failed.swap_remove(i).1);
                 }
+                enqueue(a, failed.into_iter().map(|(id, _)| id).collect())?;
                 db::set_meta(&a.db(), "history_id", &new_id)?;
                 let grew: Vec<String> = {
                     let c = a.db();
@@ -1077,7 +1119,12 @@ async fn auto_label(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
     // burst of mail is labelled in full and a failure retries from the batch that failed.
     for batch in mail.chunks(40) {
         apply_label_rules(app, a, batch).await?;
-        let done = batch.iter().map(|m| m.date).max().unwrap_or_default();
+        let done = batch
+            .iter()
+            .map(|m| m.date)
+            .max()
+            .unwrap_or_default()
+            .min(now_ms());
         db::set_meta(&a.db(), "ai_labeled_at", &done.to_string())?;
     }
     Ok(())
@@ -1641,7 +1688,13 @@ async fn mark_all_read(
             }
             continue;
         }
-        let token = a.access_token(&s.http).await?;
+        let token = match a.access_token(&s.http).await {
+            Ok(t) => t,
+            Err(e) => {
+                restore_threads(&app, &a, None, ids).await;
+                return Err(e.into());
+            }
+        };
         let g = Gmail {
             http: &s.http,
             token: &token,
@@ -1659,8 +1712,7 @@ async fn mark_all_read(
         }
         .await;
         if let Err(e) = remote {
-            let _ = fetch_threads(&app, &a, &g, ids).await;
-            let _ = app.emit(CHANGED, ());
+            restore_threads(&app, &a, Some(&g), ids).await;
             return Err(e.into());
         }
     }
@@ -1784,7 +1836,12 @@ async fn delete_forever(
 async fn delete_trashed(g: &Gmail<'_>, threads: &[String]) -> anyhow::Result<()> {
     let mut msgs = Vec::new();
     for id in threads {
-        let t = g.thread(id, false).await?;
+        // Already gone (purged, or deleted on another device): nothing left to delete there.
+        let t = match g.thread(id, false).await {
+            Ok(t) => t,
+            Err(e) if gmail::is_not_found(&e) => continue,
+            Err(e) => return Err(e),
+        };
         msgs.extend(
             t.messages
                 .into_iter()
@@ -3483,6 +3540,9 @@ mod tests {
             budgeted_fetches(&db, &ids, FULL_COST),
             (vec![("f".into(), true)], FULL_COST)
         );
+        // A longer interval doesn't spend several minutes' worth in one burst.
+        assert_eq!(tick_budget(300), 3600);
+        assert_eq!(tick_budget(3600), 3600);
         assert!(
             tick_budget(15) >= FULL_COST,
             "even the shortest tick can fetch one full thread"
