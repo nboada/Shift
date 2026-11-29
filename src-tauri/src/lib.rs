@@ -168,9 +168,21 @@ const CHANGED: &str = "mail-changed";
 /// The prefix keeps new cache names separate from the legacy address-based names.
 fn db_path(dir: &Path, email: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(email.to_lowercase().as_bytes());
+    let email = email.to_lowercase();
+    let digest = Sha256::digest(email.as_bytes());
     let key: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    dir.join("accounts").join(format!("~{key}.sqlite3"))
+    // The readable part names the account when its file is damaged; the hash keeps similar addresses apart.
+    let safe: String = email
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "@.-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    dir.join("accounts").join(format!("{safe}~{key}.sqlite3"))
 }
 
 fn storage_dir(dir: PathBuf, demo: bool) -> anyhow::Result<PathBuf> {
@@ -219,12 +231,8 @@ fn load_accounts(dir: &Path) -> anyhow::Result<(Vec<Arc<Account>>, Vec<String>)>
                             }
                         }
                     }
-                    broken.push(
-                        path.file_stem()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
+                    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                    broken.push(stem.split('~').next().unwrap_or_default().to_owned());
                 }
             }
         }
@@ -1110,7 +1118,13 @@ async fn auto_label(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
             return Ok(());
         };
         // Read or not: opening an email from its notification before this runs shouldn't keep it unlabelled.
-        db::inbox_mail(&c, since, false)?
+        {
+            // Like new_mail: the watermark stops at now, so future-dated mail would be sent to the AI on every run.
+            let now = now_ms();
+            let mut mail = db::inbox_mail(&c, since, false)?;
+            mail.retain(|m| m.date <= now);
+            mail
+        }
     };
     if mail.is_empty() {
         return Ok(());
@@ -3742,6 +3756,13 @@ mod tests {
         assert_eq!(
             db_path(&dir, "Nic@Example.com"),
             db_path(&dir, "nic@example.com")
+        );
+        assert!(
+            db_path(&dir, "nic+work@example.com")
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("nic_work@example.com~")
         );
         assert_eq!(
             db_path(&dir, "../../etc").parent(),
