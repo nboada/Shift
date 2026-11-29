@@ -175,8 +175,9 @@ export function decodeEntities(s: string) {
   return t.value;
 }
 
+// break-word, not anywhere: anywhere also shrinks table columns to a letter wide (order tables, receipts).
 export const EMAIL_CSS = `<style>
-  body { margin: 0; padding: 16px; font: 14px/1.5 -apple-system, system-ui, sans-serif; color: #1d1d1f; overflow-wrap: anywhere; }
+  body { margin: 0; padding: 16px; font: 14px/1.5 -apple-system, system-ui, sans-serif; color: #1d1d1f; overflow-wrap: break-word; }
   img { max-width: 100%; height: auto; }
   blockquote { margin-left: 0; padding-left: 12px; border-left: 3px solid #ddd; color: #555; }
   ${FOLD_CSS}
