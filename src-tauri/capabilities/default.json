@@ -68,6 +68,8 @@
     "allow-has-ai-key",
     "allow-delete-ai-key",
     "allow-take-scheduled",
-    "allow-modify-many"
+    "allow-modify-many",
+    "allow-cloud-status",
+    "allow-set-cloud-sync"
   ]
 }

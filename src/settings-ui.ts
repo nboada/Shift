@@ -2,10 +2,12 @@ import { renderQuote } from "./email-view";
 import { iconClass } from "./icons";
 import { DEVICE, IS_IOS } from "./platform";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { checkForUpdate } from "./updates";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ask } from "./dialog";
+import { toast } from "./toast";
 import { ACTIONS, comboOf, formatCombo, keysFor } from "./keys";
 import {
   DEFAULT_WRITING_RULES,
@@ -55,6 +57,69 @@ type Ctx = {
   onSignOut: (email: string) => void;
 };
 let ctx: Ctx;
+
+type CloudStatus = {
+  enabled: boolean;
+  available: boolean;
+  lastSync: number | null;
+  error: string | null;
+  waiting: string[];
+};
+/** Null until the backend answers, and for good where it refuses (the demo): the iCloud group then stays hidden. */
+let cloud: CloudStatus | null = null;
+
+function cloudLine(c: CloudStatus) {
+  const lines = c.waiting.map((e) => `Waiting for the sign-in for ${esc(e)} from iCloud`);
+  if (c.error) lines.unshift(esc(c.error));
+  else if (c.lastSync) {
+    const mins = Math.round((c.lastSync - Date.now()) / 60000);
+    const when =
+      Math.abs(mins) < 1
+        ? "just now"
+        : new Intl.RelativeTimeFormat("en", { numeric: "auto" }).format(
+            ...((Math.abs(mins) < 60
+              ? [mins, "minute"]
+              : Math.abs(mins) < 1440
+                ? [Math.round(mins / 60), "hour"]
+                : [Math.round(mins / 1440), "day"]) as [number, Intl.RelativeTimeFormatUnit]),
+          );
+    lines.unshift(`Last synced ${when}`);
+  }
+  return lines.join("<br>");
+}
+
+async function refreshCloud() {
+  const before = cloud === null;
+  cloud = await invoke<CloudStatus>("cloud_status").catch(() => null);
+  if (before && cloud && current === "general" && settingsOpen()) return show("general");
+  const line = document.getElementById("icloud-status");
+  if (line && cloud) line.innerHTML = cloudLine(cloud);
+  const box = document.getElementById("icloud-sync") as HTMLInputElement | null;
+  if (box && cloud) box.checked = cloud.enabled;
+}
+
+async function setCloud(box: HTMLInputElement) {
+  const enabled = box.checked;
+  if (
+    enabled &&
+    !(await ask({
+      title: "Sync with iCloud?",
+      message:
+        "Your accounts, sign-ins, settings, signatures and shortcuts will sync through iCloud to every Mac signed into your Apple ID. Mail isn't synced: each Mac downloads it. Zoom and text sizes stay on each Mac.",
+      confirm: "Turn on",
+    }))
+  ) {
+    box.checked = false;
+    return;
+  }
+  try {
+    cloud = await invoke<CloudStatus>("set_cloud_sync", { enabled });
+  } catch (err) {
+    box.checked = !enabled;
+    toast(String(err), { kind: "error" });
+  }
+  void refreshCloud();
+}
 let current = "general";
 let accountOpen: string | null = null;
 const root = () => document.getElementById("settings") as HTMLDialogElement;
@@ -454,6 +519,16 @@ const render: Record<string, () => string> = {
         `Opened mail always loads from this ${DEVICE} instantly.`,
       ),
     ) +
+    (cloud
+      ? group(
+          "iCloud",
+          row(
+            "Sync with iCloud",
+            `<input type="checkbox" class="switch" role="switch" id="icloud-sync" ${cloud.enabled ? "checked" : ""} />`,
+            "Your accounts, sign-ins, settings, signatures and shortcuts, on every Mac signed into your Apple ID. Mail isn't synced: each Mac downloads it.",
+          ) + `<p class="hint" id="icloud-status">${cloudLine(cloud)}</p>`,
+        )
+      : "") +
     // iOS has no login items: the system decides when the app runs.
     (IS_IOS
       ? ""
@@ -841,6 +916,7 @@ function show(section: string) {
   if (section === "inbox") void renderFollowUps();
   if (section === "general") {
     void refreshOpenAtLogin();
+    void refreshCloud();
     void getVersion().then((v) => {
       const el = document.getElementById("app-version");
       if (el) el.textContent = `Shift ${v}`;
@@ -1123,6 +1199,9 @@ window.addEventListener(
 
 export function initSettings(c: Ctx) {
   ctx = c;
+  void refreshCloud();
+  setInterval(() => settingsOpen() && void refreshCloud(), 10_000);
+  void listen("settings-changed", () => settingsOpen() && !searching && show(current)).catch(() => {});
   const nav = root().querySelector(".settings-nav")!;
   // The phone shows one pane at a time, like iOS Settings: the sections, then the one tapped, with a way back.
   if (IS_IOS) {
@@ -1203,6 +1282,7 @@ export function initSettings(c: Ctx) {
       });
       return;
     }
+    if (el.id === "icloud-sync") return void setCloud(el);
     const sigField = el.dataset.accountSig as "text" | "html" | undefined;
     if (sigField && accountOpen) {
       setAccountSetting(accountOpen, "signature", { ...signatureFor(accountOpen), [sigField]: el.value });

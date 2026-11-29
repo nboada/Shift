@@ -12,6 +12,9 @@
 #   .p8 offline (or in ~/.appstoreconnect/private_keys, mode 600); notarization reads only the Keychain copy:
 #   printf 'add-generic-password -U -s shift-asc-api -a <key id> -w %s\n' "$(base64 -i AuthKey_<key id>.p8)" | security -i
 #   security add-generic-password -s shift-updater -a key -w "$(cat ~/.tauri/shift-updater.key)"
+#   The Developer ID provisioning profile with the iCloud capability (iCloud sync needs it), from the Apple developer
+#   site or the App Store Connect API, saved as ~/.appstoreconnect/Shift.provisionprofile. It isn't secret, but it
+#   expires with the Developer ID certificate: make a new one when that's renewed.
 #   The update signing key (made with bunx tauri signer generate) lives in the Keychain, not a plain file: anyone who
 #   reads it can sign updates that installed copies install. Once it's in the Keychain, move ~/.tauri/shift-updater.key
 #   to an offline backup; losing the key means installed copies can't verify future updates.
@@ -53,7 +56,14 @@ fi
 export APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH TAURI_SIGNING_PRIVATE_KEY
 export APPLE_TEAM_ID=$TEAM TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
 
-bun run tauri build --target universal-apple-darwin
+# iCloud sync needs entitlements, and a Developer ID app with them only launches with its provisioning profile
+# embedded, so both go into release builds only (dev builds run without them and sync stays off-device).
+PROFILE=$HOME/.appstoreconnect/Shift.provisionprofile
+if [ ! -f "$PROFILE" ]; then
+  echo "error: $PROFILE is missing (Developer ID profile with iCloud; see the header)" >&2
+  exit 1
+fi
+bun run tauri build --target universal-apple-darwin --config "{\"bundle\":{\"macOS\":{\"entitlements\":\"Entitlements.release.plist\",\"files\":{\"embedded.provisionprofile\":\"$PROFILE\"}}}}"
 
 OUT=src-tauri/target/universal-apple-darwin/release/bundle
 DMG=$(ls "$OUT"/dmg/*.dmg)

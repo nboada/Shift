@@ -77,6 +77,7 @@ dependencies = [
  "mail-parser",
  "mail-send",
  "objc2",
+ "objc2-foundation",
  "reqwest",
  "rusqlite",
  "rustls-platform-verifier",
