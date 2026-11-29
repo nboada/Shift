@@ -33,6 +33,7 @@ struct Account {
     db: Mutex<Connection>,
     token: tokio::sync::Mutex<Option<auth::Token>>,
     syncing: tokio::sync::Mutex<()>,
+    paging: tokio::sync::Mutex<()>,
     /// Held while due scheduled emails go out, so overlapping syncs can't send the same one twice.
     sending: tokio::sync::Mutex<()>,
     /// Held while auto-label runs, which happens beside the sync rather than inside it.
@@ -54,6 +55,7 @@ impl Account {
             db: Mutex::new(conn),
             token: Default::default(),
             syncing: Default::default(),
+            paging: Default::default(),
             sending: Default::default(),
             labeling: Default::default(),
             changes: Default::default(),
@@ -523,6 +525,7 @@ async fn load_more(
         if a.imap.is_some() {
             continue;
         }
+        let _paging = a.paging.lock().await;
         let mut page = match db::get_meta(&a.db(), &key)? {
             Some(t) if t == "done" => continue,
             Some(t) => t,
@@ -539,14 +542,14 @@ async fn load_more(
             let (ids, next) = g.thread_page(q, label.as_deref(), &page).await?;
             {
                 let c = a.db();
-                fresh.extend(
-                    ids.into_iter()
-                        .filter(|id| !db::has_thread(&c, id).unwrap_or(true)),
-                );
-                db::set_meta(&c, &key, next.as_deref().unwrap_or("done"))?;
+                for id in ids {
+                    if !db::has_thread(&c, &id)? {
+                        fresh.push(id);
+                    }
+                }
             }
-            page = next.clone().unwrap_or_default();
-            if next.is_none() || !fresh.is_empty() {
+            page = next.unwrap_or_default();
+            if page.is_empty() || !fresh.is_empty() {
                 break;
             }
         }
@@ -559,12 +562,22 @@ async fn load_more(
             fresh.into_iter().map(|id| (id, false)).collect(),
         )
         .await;
-        if let Some((_, e)) = failed.into_iter().next() {
-            return Err(e.into());
-        }
+        finish_older_page(&a.db(), &key, &page, failed)?;
     }
     let _ = app.emit(CHANGED, ());
     Ok((added, more))
+}
+
+fn finish_older_page(
+    conn: &Connection,
+    key: &str,
+    next: &str,
+    failures: Vec<(String, anyhow::Error)>,
+) -> anyhow::Result<()> {
+    if let Some((_, error)) = failures.into_iter().next() {
+        return Err(error);
+    }
+    db::set_meta(conn, key, if next.is_empty() { "done" } else { next })
 }
 
 /// Adds threads to the end of the backfill queue, skipping ones already in it.
@@ -3411,6 +3424,18 @@ fn quit_now(app: AppHandle) {
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn a_failed_last_page_can_be_retried_from_its_saved_cursor() {
+        let c = db::open(Path::new(":memory:")).unwrap();
+        let key = "more:INBOX";
+        db::set_meta(&c, key, "older").unwrap();
+        assert!(
+            finish_older_page(&c, key, "", vec![("t".into(), anyhow::anyhow!("offline"))]).is_err()
+        );
+        assert_eq!(db::get_meta(&c, key).unwrap().as_deref(), Some("older"));
+        finish_older_page(&c, key, "", vec![]).unwrap();
+        assert_eq!(db::get_meta(&c, key).unwrap().as_deref(), Some("done"));
+    }
     #[test]
     fn background_fetching_stays_under_gmails_quota() {
         // 6,000 units a minute per user; background work may use 60% of it at any interval.
