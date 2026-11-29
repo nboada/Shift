@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS attachments (
   attachment_id TEXT, content_id TEXT, data BLOB,
   PRIMARY KEY (message_id, idx)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS scheduled (
-  id INTEGER PRIMARY KEY, draft_id TEXT, send_at INTEGER NOT NULL, draft TEXT NOT NULL, ui TEXT NOT NULL,
+  id INTEGER PRIMARY KEY AUTOINCREMENT, draft_id TEXT, send_at INTEGER NOT NULL, draft TEXT NOT NULL, ui TEXT NOT NULL,
   sending INTEGER NOT NULL DEFAULT 0, error TEXT);
 CREATE TABLE IF NOT EXISTS pending_ops (
   seq INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, add_labels TEXT NOT NULL, remove_labels TEXT NOT NULL,
@@ -49,7 +49,7 @@ CREATE INDEX IF NOT EXISTS imap_uids_id ON imap_uids(id);
 ";
 
 /// Schema version, kept in `PRAGMA user_version`. Bump it and add an `if version < N` step to `open` for each change.
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
 
 pub fn open(path: &std::path::Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
@@ -98,6 +98,16 @@ pub fn open(path: &std::path::Path) -> Result<Connection> {
     if version < 5 {
         // The one-time code in the newest message, found when it's fetched. Older mail has none worth showing.
         add_column(&tx, "threads", "code TEXT")?;
+    }
+    if version < 6 {
+        // A stale Undo button must never address a different email after a row has been removed.
+        tx.execute_batch("CREATE TABLE scheduled_v6 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, draft_id TEXT, send_at INTEGER NOT NULL, draft TEXT NOT NULL,
+            ui TEXT NOT NULL, sending INTEGER NOT NULL DEFAULT 0, error TEXT);
+            INSERT INTO scheduled_v6 (id,draft_id,send_at,draft,ui,sending,error)
+            SELECT id,draft_id,send_at,draft,ui,sending,error FROM scheduled;
+            DROP TABLE scheduled;
+            ALTER TABLE scheduled_v6 RENAME TO scheduled;")?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {VERSION}"))?;
     tx.commit()?;
@@ -249,9 +259,9 @@ pub fn take_scheduled(conn: &mut Connection, id: i64) -> Result<serde_json::Valu
     if sending {
         anyhow::bail!("It's already being sent");
     }
+    let mut draft: serde_json::Value = serde_json::from_str(&draft)?;
     tx.execute("DELETE FROM scheduled WHERE id = ?1", [id])?;
     tx.commit()?;
-    let mut draft: serde_json::Value = serde_json::from_str(&draft)?;
     Ok(draft["attachments"].take())
 }
 
@@ -1342,7 +1352,11 @@ mod tests {
         release(&c, id, "offline").unwrap();
         assert_eq!(take_scheduled(&mut c, id).unwrap()[0]["name"], "a.txt");
         assert!(scheduled(&c, None).unwrap().is_empty(), "off the schedule");
+        let next = add_scheduled(&c, Some("new"), 200, &draft, &serde_json::json!({})).unwrap();
+        assert_ne!(id, next);
         assert!(take_scheduled(&mut c, id).is_err(), "already gone (sent)");
+        assert!(reschedule(&c, id, None).is_err());
+        assert_eq!(scheduled(&c, None).unwrap()[0].id, next);
     }
 
     #[test]
