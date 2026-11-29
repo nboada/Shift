@@ -876,6 +876,7 @@ async fn sync_all(app: &AppHandle) {
             result = sync_account(app, a).await;
         }
         if let Err(e) = result {
+            eprintln!("{} sync: {e:#}", a.email);
             let _ = app.emit("sync-error", format!("{}: {e:#}", a.email));
         }
     }))
