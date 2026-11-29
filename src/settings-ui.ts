@@ -504,6 +504,11 @@ const render: Record<string, () => string> = {
           )) +
         row("Show avatars", toggle("appearance.showAvatars")) +
         row(
+          "Look up sender logos",
+          toggle("appearance.senderLogos", !settings.appearance.showAvatars),
+          "Send company domains to Google’s icon service to show logos in place of initials.",
+        ) +
+        row(
           "Preview lines",
           segmented("appearance.snippetLines", [
             [0, "None"],

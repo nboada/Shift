@@ -9,7 +9,7 @@ import type { Label, MailCore, Message, Thread } from "./core/mail";
 import { inviteCard, isCalendarFile } from "./invite";
 import { IS_IOS } from "./platform";
 import { FOLD_CSS } from "./quote";
-import { bareEmail, displayName, splitList } from "./recipients";
+import { bareEmail, displayName, logoDomain, splitList } from "./recipients";
 import { accountSettings, settings } from "./settings";
 import { toast } from "./toast";
 
@@ -74,32 +74,6 @@ export const labelDot = (_name: string, color: string | null) =>
     ? `<span class="label-dot" data-color="${color.slice(1).toLowerCase()}"></span>`
     : `<span class="label-dot none"></span>`;
 
-const PERSONAL_DOMAINS = new Set([
-  "gmail.com",
-  "googlemail.com",
-  "outlook.com",
-  "hotmail.com",
-  "live.com",
-  "msn.com",
-  "icloud.com",
-  "me.com",
-  "mac.com",
-  "yahoo.com",
-  "aol.com",
-  "proton.me",
-  "protonmail.com",
-  "fastmail.com",
-  "bigpond.com",
-]);
-
-// shortcut: approximates the registrable domain (handles com.au/co.uk style suffixes); swap in a public-suffix list if logos misfire.
-function siteDomain(domain: string) {
-  const parts = domain.split(".");
-  const n =
-    parts.length > 2 && parts.at(-1)!.length === 2 && /^(com|co|org|net|gov|edu|ac)$/.test(parts.at(-2)!) ? 3 : 2;
-  return parts.slice(-n).join(".");
-}
-
 /** The Copy button for an email's one-time code. Clicks are the interface's to handle, by `data-code`. */
 export function codeChip(code: string) {
   return `<button type="button" class="code-chip" data-code="${esc(code)}" data-tip="Copy code" aria-label="Copy code ${esc(code)}"><i class="ti ti-copy" aria-hidden="true"></i>Copy ${esc(code)}</button>`;
@@ -118,8 +92,7 @@ export function avatar(addr: string) {
       .join("")
       .toUpperCase() || "?";
   const color = hash(email) % 8;
-  const domain = email.split("@")[1] ?? "";
-  const site = domain && !PERSONAL_DOMAINS.has(domain) ? siteDomain(domain) : "";
+  const site = logoDomain(email, settings.appearance);
   const known = site ? logos.get(site) : false;
   // Initials show until a logo has loaded once; after that the domain's logo is drawn straight away.
   const logo =

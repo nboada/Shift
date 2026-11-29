@@ -20,6 +20,7 @@ export const DEFAULTS = {
     theme: "system" as "system" | "light" | "dark",
     density: "comfortable" as "comfortable" | "compact",
     showAvatars: true,
+    senderLogos: false,
     snippetLines: 2,
     layout: "split" as "split" | "wide",
     uniformEmailFont: true,

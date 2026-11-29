@@ -208,3 +208,35 @@ export class Recipients {
       .join("");
   }
 }
+
+const PERSONAL_DOMAINS = new Set([
+  "gmail.com",
+  "googlemail.com",
+  "outlook.com",
+  "hotmail.com",
+  "live.com",
+  "msn.com",
+  "icloud.com",
+  "me.com",
+  "mac.com",
+  "yahoo.com",
+  "aol.com",
+  "proton.me",
+  "protonmail.com",
+  "fastmail.com",
+  "bigpond.com",
+]);
+
+// shortcut: approximates the registrable domain (handles com.au/co.uk style suffixes); swap in a public-suffix list if logos misfire.
+export function logoDomain(
+  email: string,
+  { showAvatars, senderLogos }: { showAvatars: boolean; senderLogos: boolean },
+) {
+  if (!showAvatars || !senderLogos) return "";
+  const domain = email.split("@")[1] ?? "";
+  if (!/^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/i.test(domain) || PERSONAL_DOMAINS.has(domain)) return "";
+  const parts = domain.split(".");
+  const n =
+    parts.length > 2 && parts.at(-1)!.length === 2 && /^(com|co|org|net|gov|edu|ac)$/.test(parts.at(-2)!) ? 3 : 2;
+  return parts.slice(-n).join(".");
+}

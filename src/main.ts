@@ -2760,6 +2760,7 @@ function updateShortcutTips() {
 
 onSettingsChange((path) => {
   applyVisualSettings();
+  if (!app.hidden && (path === "appearance.senderLogos" || path === "appearance.showAvatars")) renderThreads();
   // The open email is drawn again in its new text size or font.
   if (
     (path === "appearance.emailTextSize" || path === "appearance.uniformEmailFont") &&
