@@ -374,10 +374,10 @@ test("a single-account scope keeps system mailboxes and leaves labels for the In
 test("delete forever goes to each account once and reports failures", async () => {
   const { core, backend, events } = setup();
   await core.loadThreads();
-  await core.deleteForever(core.threads.filter((t) => t.account === ANA));
+  expect(await core.deleteForever(core.threads.filter((t) => t.account === ANA))).toBe(true);
   expect(backend.mail.map((s) => s.id)).toEqual(["w1", "w2"]);
   backend.failing.add("delete_forever");
-  await core.deleteForever(core.threads.filter((t) => t.id === "w1"));
+  expect(await core.deleteForever(core.threads.filter((t) => t.id === "w1"))).toBe(false);
   expect(events).toContainEqual({ type: "error", message: "offline" });
 });
 

@@ -622,7 +622,7 @@ export function mountPhone(mail: MailCore) {
           });
           if (!yes) return false;
           removeAll(ts);
-          void mail.deleteForever(ts);
+          if (!(await mail.deleteForever(ts))) return false;
           toast(n > 1 ? `Deleted${many} forever` : "Deleted forever", { kind: "success" });
           return true;
         }

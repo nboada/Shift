@@ -449,12 +449,19 @@ export function createMailCore(
     /** Delete inside Trash: gone for good in Gmail too. The UI asks first and takes the threads off its list. */
     async deleteForever(list: Thread[]) {
       const byAccount = new Map<string, string[]>();
-      for (const t of list) byAccount.set(t.account, [...(byAccount.get(t.account) ?? []), t.id]);
-      await Promise.all(
-        [...byAccount].map(([account, ids]) =>
-          invoke("delete_forever", { account, ids }).catch((e) => {mail.refresh();emit({ type: "error", message: String(e) });}),
-        ),
+      for (const t of list) {
+        const ids = byAccount.get(t.account);
+        if (ids) ids.push(t.id);
+        else byAccount.set(t.account, [t.id]);
+      }
+      const results = await Promise.allSettled(
+        [...byAccount].map(([account, ids]) => invoke("delete_forever", { account, ids })),
       );
+      const failures = results.filter((result) => result.status === "rejected");
+      if (!failures.length) return true;
+      mail.refresh();
+      for (const failure of failures) emit({ type: "error", message: String(failure.reason) });
+      return false;
     },
 
     emptyMailbox: (id: string) => invoke("empty_mailbox", { label: id, accounts: mail.scope }),
