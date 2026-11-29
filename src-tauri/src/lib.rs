@@ -62,6 +62,14 @@ impl Account {
         })
     }
 
+    fn cache_path(&self) -> anyhow::Result<PathBuf> {
+        self.db()
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("This account has no on-disk cache"))
+    }
+
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db
             .lock()
@@ -157,20 +165,12 @@ type R<T> = Result<T, Error>;
 
 const CHANGED: &str = "mail-changed";
 
-/// accounts/<email>.sqlite3, with anything unusual in the address replaced so it's a safe filename.
+/// The prefix keeps new cache names separate from the legacy address-based names.
 fn db_path(dir: &Path, email: &str) -> PathBuf {
-    let safe: String = email
-        .to_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || "@._-".contains(c) {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    dir.join("accounts").join(format!("{safe}.sqlite3"))
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(email.to_lowercase().as_bytes());
+    let key: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    dir.join("accounts").join(format!("~{key}.sqlite3"))
 }
 
 /// Opens every account database in accounts/, oldest first. Files without an account email are skipped. One that
@@ -229,6 +229,9 @@ fn migrate_single_account(dir: &Path) -> anyhow::Result<()> {
     match email {
         Some(email) => {
             let new = db_path(dir, &email);
+            if new.exists() {
+                anyhow::bail!("An account cache already exists for {email}");
+            }
             for suffix in ["", "-wal", "-shm"] {
                 let from = PathBuf::from(format!("{}{suffix}", old.display()));
                 if from.exists() {
@@ -1403,6 +1406,9 @@ async fn add_account(app: AppHandle, s: tauri::State<'_, State>) -> R<String> {
     }
     .profile()
     .await?;
+    if s.account(&email).is_ok_and(|a| a.imap.is_some()) {
+        return Err(anyhow::anyhow!("{email} is already signed in with IMAP").into());
+    }
     auth::store_refresh(&email, &refresh)?;
     let account = match s.account(&email) {
         Ok(existing) => existing, // signing in again to an account that's already here just refreshes its login
@@ -1439,11 +1445,15 @@ async fn add_imap_account(
 ) -> R<String> {
     let email = email.trim().to_lowercase();
     imap::check(&config, &password).await?;
-    if s.account(&email).is_ok_and(|a| a.imap.is_none()) {
-        return Err(anyhow::anyhow!("{email} is already signed in with Google").into());
-    }
+    let path = match s.account(&email) {
+        Ok(a) if a.imap.is_none() => {
+            return Err(anyhow::anyhow!("{email} is already signed in with Google").into());
+        }
+        Ok(a) => a.cache_path()?,
+        Err(_) => db_path(&s.dir, &email),
+    };
     auth::store_refresh(&email, &password)?;
-    let conn = db::open(&db_path(&s.dir, &email))?;
+    let conn = db::open(&path)?;
     db::set_meta(&conn, "email", &email)?;
     db::set_meta(&conn, "imap", &serde_json::to_string(&config)?)?;
     let a = Account::new(email.clone(), conn);
@@ -1474,7 +1484,7 @@ async fn sign_out(s: tauri::State<'_, State>, account: String) -> R<()> {
     auth::forget(&a.email);
     db::wipe(&a.db())?;
     if !s.demo {
-        let path = db_path(&s.dir, &a.email);
+        let path = a.cache_path()?;
         drop(a);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
@@ -3614,18 +3624,33 @@ mod tests {
     fn account_files_are_safe_and_migration_moves_the_old_database() {
         let dir = std::env::temp_dir().join(format!("shift-accounts-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("accounts")).unwrap();
-        assert!(
-            db_path(&dir, "Nic+Work@Example.com")
-                .ends_with("accounts/nic_work@example.com.sqlite3")
+        assert_ne!(
+            db_path(&dir, "nic+work@example.com"),
+            db_path(&dir, "nic_work@example.com")
         );
-        assert!(
-            db_path(&dir, "../../etc")
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with(".._.._etc")
+        assert_eq!(
+            db_path(&dir, "Nic@Example.com"),
+            db_path(&dir, "nic@example.com")
         );
+        assert_eq!(
+            db_path(&dir, "../../etc").parent(),
+            Some(dir.join("accounts").as_path())
+        );
+        let legacy = dir.join("accounts/nic_work@example.com.sqlite3");
+        let conn = db::open(&legacy).unwrap();
+        db::set_meta(&conn, "email", "nic+work@example.com").unwrap();
+        drop(conn);
+        let (existing, _) = load_accounts(&dir).unwrap();
+        assert_eq!(
+            existing[0].cache_path().unwrap(),
+            legacy.canonicalize().unwrap()
+        );
+        assert_ne!(
+            existing[0].cache_path().unwrap(),
+            db_path(&dir, "nic_work@example.com")
+        );
+        drop(existing);
+        std::fs::remove_file(legacy).unwrap();
 
         let old = db::open(&dir.join("mail.sqlite3")).unwrap();
         db::set_meta(&old, "email", "me@x.com").unwrap();
