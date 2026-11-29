@@ -2,6 +2,7 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 import type { Attachment } from "../attachments";
 import type { Invite } from "../invite";
+import { parseAddress, splitList } from "../recipients";
 import { formatWhen } from "../schedule";
 import { accountSettings, orderAccounts, settings } from "../settings";
 
@@ -233,7 +234,10 @@ export function createMailCore(
             id,
             account: r.account,
             subject: r.ui.fields.subject ?? "",
-            sender: `To: ${r.draft.to}`,
+            // Names where the draft has them, else addresses: a bare "<a@b>" would otherwise show as just "To:".
+            sender: `To: ${splitList(r.draft.to)
+              .map((a) => parseAddress(a).find(Boolean))
+              .join(", ")}`,
             snippet: r.sending
               ? "Sending…"
               : r.error
