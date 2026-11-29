@@ -285,7 +285,7 @@ const FULL_COST: i64 = 120;
 
 /// Quota units one sync tick may spend on background fetching, scaled to how often ticks run.
 fn tick_budget(interval_secs: u64) -> i64 {
-    6000 * 6 / 10 * interval_secs as i64 / 60
+    6000 * 6 / 10 * interval_secs.min(60) as i64 / 60
 }
 
 /// Fetches threads 4 at a time; returns the ones that failed, with why.
@@ -585,7 +585,22 @@ fn enqueue(a: &Account, ids: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Returns how many it took and the quota units that cost; at least one thread a tick, so the queue always moves.
+fn budgeted_fetches(conn: &Connection, ids: &[String], budget: i64) -> (Vec<(String, bool)>, i64) {
+    let mut jobs: Vec<(String, bool)> = Vec::new();
+    let mut spent = 0;
+    for id in ids {
+        let full = db::is_full(conn, id);
+        let cost = if full { FULL_COST } else { METADATA_COST };
+        if spent + cost > budget {
+            break;
+        }
+        spent += cost;
+        jobs.push((id.clone(), full));
+    }
+    (jobs, spent)
+}
+
+/// Returns the number of queued threads attempted and their quota cost.
 async fn backfill(
     app: &AppHandle,
     a: &Account,
@@ -596,17 +611,7 @@ async fn backfill(
         Some(json) => serde_json::from_str(&json)?,
         None => return Ok((0, 0)),
     };
-    let mut jobs: Vec<(String, bool)> = Vec::new();
-    let mut spent = 0;
-    for id in &queue {
-        let full = db::is_full(&a.db(), id);
-        let cost = if full { FULL_COST } else { METADATA_COST };
-        if !jobs.is_empty() && spent + cost > budget {
-            break;
-        }
-        spent += cost;
-        jobs.push((id.clone(), full));
-    }
+    let (jobs, spent) = budgeted_fetches(&a.db(), &queue, budget);
     let take = jobs.len();
     // shortcut: the whole remaining queue is re-serialised to `meta` every tick, fine for a few hundred thousand ids;
     // move it to its own table if huge mailboxes make the first sync slow.
@@ -649,18 +654,20 @@ async fn sync_account(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
                 changed = !ids.is_empty();
                 // A burst (a day offline, a bulk action elsewhere) is fetched over several ticks: what doesn't fit
                 // this tick's budget joins the backfill queue, which already persists and retries.
-                let fits = (budget / METADATA_COST).max(1) as usize;
-                if ids.len() > fits {
-                    enqueue(a, ids.split_off(fits))?;
+                let (jobs, cost) = budgeted_fetches(&a.db(), &ids, budget);
+                if jobs.len() < ids.len() {
+                    enqueue(a, ids.split_off(jobs.len()))?;
                 }
-                budget -= ids.len() as i64 * METADATA_COST;
+                budget -= cost;
                 let before = {
                     let c = a.db();
                     ids.iter()
                         .map(|id| db::thread_date(&c, id))
                         .collect::<anyhow::Result<Vec<_>>>()?
                 };
-                fetch_threads(app, a, &g, ids.clone()).await?;
+                if let Some((_, error)) = fetch(app, a, &g, jobs).await.into_iter().next() {
+                    return Err(error);
+                }
                 db::set_meta(&a.db(), "history_id", &new_id)?;
                 let grew: Vec<String> = {
                     let c = a.db();
@@ -3416,10 +3423,19 @@ mod tests {
     #[test]
     fn background_fetching_stays_under_gmails_quota() {
         // 6,000 units a minute per user; background work may use 60% of it at any interval.
-        for secs in [15, 30, 60, 300] {
+        for secs in [15, 30, 60] {
             let per_minute = tick_budget(secs) * 60 / secs as i64;
             assert_eq!(per_minute, 3600, "{secs}s interval");
         }
+        assert_eq!(tick_budget(900), tick_budget(60));
+        let db = db::open(Path::new(":memory:")).unwrap();
+        db.execute("INSERT INTO threads (id, subject, sender, snippet, date, count, full) VALUES ('f', '', '', '', 1, 1, 1)", []).unwrap();
+        let ids = vec!["f".to_owned(), "m".to_owned()];
+        assert_eq!(budgeted_fetches(&db, &ids, 0), (vec![], 0));
+        assert_eq!(
+            budgeted_fetches(&db, &ids, FULL_COST),
+            (vec![("f".into(), true)], FULL_COST)
+        );
         assert!(
             tick_budget(15) >= FULL_COST,
             "even the shortest tick can fetch one full thread"
