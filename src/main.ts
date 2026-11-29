@@ -4,7 +4,7 @@ import { initOnboarding, onboardingDue, startOnboarding } from "./onboarding";
 import { initCleanup, openCleanup } from "./cleanup";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { SEND, bindingsFrom, comboOf, formatCombo, keysFor } from "./keys";
 import {
   ACCOUNT_COLOR_ORDER,
@@ -2937,14 +2937,29 @@ const saveBeforeQuit = async () => {
   await compose.flush();
 };
 onSaveError((err) => toast(`Couldn't save your settings: ${err}`, { kind: "error" }));
-// ⌘Q: the backend waits (up to 5 s) for this before quitting.
-listen("before-quit", () => void saveBeforeQuit().finally(() => invoke("quit_now")));
+listen("before-quit", async () => {
+  await emit("quit-save-started");
+  try {
+    await saveBeforeQuit();
+    await invoke("quit_now");
+  } catch (e) {
+    await getCurrentWindow().show();
+    await getCurrentWindow().setFocus();
+    toast(String(e), { kind: "error" });
+  }
+});
 initUpdates(saveBeforeQuit);
 // With Settings → General → "Install updates automatically", the release is already in place: only restart.
 listen<string>("update-ready", (e) =>
   toast(`Shift ${e.payload} is ready`, {
     ms: 10 * 60_000,
-    action: { label: "Restart", run: () => void saveBeforeQuit().finally(() => invoke("restart_app")) },
+    action: {
+      label: "Restart",
+      run: () =>
+        void saveBeforeQuit()
+          .then(() => invoke("restart_app"))
+          .catch((e) => toast(String(e), { kind: "error" })),
+    },
   }),
 );
 

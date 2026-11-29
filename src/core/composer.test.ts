@@ -571,3 +571,17 @@ test("opening another composer waits for a close that is saving in the backgroun
   expect(ui.shown.at(-1)?.fields.body).toBe("Keep this draft");
   expect(backend.of("save_draft")).toHaveLength(1);
 });
+
+test("quit and update restart wait for the draft to reach storage", async () => {
+  const { backend, ui, compose } = setup();
+  await compose.write();
+  ui.type({ to: "ben@example.net", body: "A pending draft" });
+  compose.touch();
+  backend.failing.add("save_draft");
+  await expect(compose.flush()).rejects.toThrow(/draft is still open/);
+  expect(ui.isOpen()).toBe(true);
+  backend.failing.clear();
+  await compose.flush();
+  expect(backend.drafts.size).toBe(1);
+  expect(ui.isOpen()).toBe(false);
+});

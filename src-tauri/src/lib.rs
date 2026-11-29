@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Listener, Manager};
 
 /// One signed-in account: its own local mail database, access token and sync lock.
 struct Account {
@@ -3379,18 +3379,22 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
-            // ⌘Q (or Quit from the Dock): give the window a moment to save an open draft first. It answers with
-            // `quit_now`; the timer quits anyway if it doesn't. `code` is None only for a user quit, not app.exit().
+            // Let an unresponsive window quit, but give a responsive one time to save its draft.
             if let tauri::RunEvent::ExitRequested { code: None, api, .. } = &event
                 && !QUIT_READY.load(std::sync::atomic::Ordering::SeqCst)
             {
                 api.prevent_exit();
+                let (started, saving) = tokio::sync::oneshot::channel();
+                let listener = app.once("quit-save-started", move |_| {
+                    let _ = started.send(());
+                });
                 let _ = app.emit("before-quit", ());
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    QUIT_READY.store(true, std::sync::atomic::Ordering::SeqCst);
-                    app.exit(0);
+                    if tokio::time::timeout(Duration::from_secs(5), saving).await.is_err() {
+                        app.unlisten(listener);
+                        quit_now(app);
+                    }
                 });
             }
             // iOS suspends the app, sync loop included, while it's in the background: catch up on return.

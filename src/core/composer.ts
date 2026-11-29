@@ -657,13 +657,10 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
 
   /** Saves an open draft before the app quits, putting a scheduled email being edited back on its schedule. */
   async function flush() {
-    const s = state;
-    if (!s) return;
-    if (pendingInputs.has(s)) await pendingInputs.get(s);
-    if (state !== s || !hasContent()) return;
-    const draft = payload(s);
-    const f = fields();
-    if ((await save(s, draft)) && s.resumeAt && s.resumeAt > Date.now()) await resume(s, draft, f).catch(() => {});
+    await close();
+    if (state) {
+      throw new Error(submitting.has(state) ? "Wait for the current send to finish." : "Your draft is still open. Save it before quitting.");
+    }
   }
 
   /** Asks the AI to draft a reply to the open conversation, from the user's `notes`. */
