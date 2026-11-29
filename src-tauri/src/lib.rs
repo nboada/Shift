@@ -3543,15 +3543,19 @@ mod tests {
 
     #[test]
     fn label_changes_stay_queued_until_gmail_answers() {
-        use std::time::Duration;
         let path = std::env::temp_dir().join(format!("shift-queue-{}.sqlite3", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let a = Account::new("me@example.com".into(), db::open(&path).unwrap());
         let archive = ["INBOX".to_string()];
         tauri::async_runtime::block_on(async {
-            let _fake = fake_gmail::start(|req, _| {
+            let received = Arc::new(tokio::sync::Notify::new());
+            let waiting = received.clone();
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            let hold = Mutex::new(hold);
+            let _fake = fake_gmail::start(move |req, _| {
                 if req.path.contains("/threads/slow/") {
-                    std::thread::sleep(Duration::from_millis(400));
+                    waiting.notify_one();
+                    let _ = hold.lock().unwrap().recv();
                 }
                 if req.path.contains("/threads/gone/") {
                     return (404, "{}".into());
@@ -3569,11 +3573,11 @@ mod tests {
             let seq = queue_change(&a, "slow", &[], &archive, false)
                 .unwrap()
                 .unwrap();
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), send("slow", seq))
-                    .await
-                    .is_err()
-            );
+            tokio::select! {
+                () = received.notified() => (),
+                result = send("slow", seq) => panic!("request finished before the fake replied: {result:?}"),
+            }
+            drop(release);
             assert!(db::has_pending(&a.db(), "slow"));
             // A later change to that thread waits behind it rather than going out first.
             assert_eq!(
