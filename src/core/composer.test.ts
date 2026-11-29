@@ -350,6 +350,23 @@ test("a forward carries the original's attachments, and Send waits for them", as
   ]);
 });
 
+test("Discard while a closing forward still waits on its files discards it", async () => {
+  const last = message({
+    attachments: [{ idx: 0, filename: "menu.pdf", mime: "application/pdf", size: 1000, content_id: null }],
+  });
+  const { backend, ui, compose } = setup(fakeMail({ selected: "t1", messages: [last] }));
+  backend.delays.set("attachment_data", 20);
+  const forwarding = compose.reply("forward");
+  await flush();
+  ui.type({ to: "cleo@example.net", body: "See attached" });
+  compose.touch();
+  const keeping = compose.close();
+  const discarding = compose.close(true);
+  await Promise.all([keeping, discarding, forwarding]);
+  expect(backend.of("save_draft")).toHaveLength(0);
+  expect(compose.state).toBeNull();
+});
+
 test("attachments stop at Gmail's 25 MB", async () => {
   const { ui, compose } = setup();
   await compose.write();

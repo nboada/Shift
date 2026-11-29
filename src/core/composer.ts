@@ -311,10 +311,14 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   }
 
   /** Closes the composer, keeping the draft (default) or deleting it. */
+  // Discard chosen while a keep-close still waits on files: the composer is still on screen, so Discard wins.
+  let discardWhileClosing = false;
   function close(discard = false) {
-    if (!closing)
+    if (closing) discardWhileClosing ||= discard;
+    else
       closing = finishClose(discard).finally(() => {
         closing = null;
+        discardWhileClosing = false;
       });
     return closing;
   }
@@ -325,6 +329,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     if (!s || submitting.has(s)) return;
     if (pendingInputs.has(s)) await pendingInputs.get(s);
     if (state !== s) return;
+    discard ||= discardWhileClosing;
     const keep = !discard && hasContent();
     const draft = keep ? payload(s) : null;
     const f = fields();
