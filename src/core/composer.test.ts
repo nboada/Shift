@@ -78,7 +78,7 @@ function fakeBackend() {
 function fakeView() {
   const typed: Fields = {};
   const shown: { fields: Fields; state: ComposeState }[] = [];
-  const toasts: { msg: string; action?: { run: () => void } }[] = [];
+  const toasts: { msg: string; expiresAt?: number; action?: { run: () => void } }[] = [];
   const errors: string[] = [];
   const kept: Fields[] = [];
   let open = false;
@@ -96,7 +96,7 @@ function fakeView() {
     kept: (f) => void kept.push(f),
     quote: (m, header) => `${header}<div data-quote="${m.id}"></div>`,
     toast(msg, opts) {
-      toasts.push({ msg, action: opts?.action });
+      toasts.push({ msg, expiresAt: opts?.expiresAt, action: opts?.action });
       return { setMessage: () => {}, close: () => {}, open: true };
     },
     where: () => "in Gmail",
@@ -242,6 +242,7 @@ test("Undo send cancels the scheduled send and reopens the email", async () => {
   expect(backend.of("send")).toHaveLength(0);
   const [{ args }] = backend.of("schedule_send");
   expect(args.draftId).toBe("d1");
+  expect(ui.toasts.at(-1)?.expiresAt).toBe(args.sendAt);
   expect(args.sendAt).toBeGreaterThan(Date.now() + 4000);
   expect(backend.scheduled.size).toBe(1);
   expect(ui.isOpen()).toBe(false);

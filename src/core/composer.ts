@@ -351,14 +351,16 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       // Undo send goes through the scheduled queue, due in `delay` seconds: it's saved in Drafts and on this device, so
       // quitting or restarting for an update during the countdown still sends it, and Undo cancels the schedule.
       let id: number;
+      let sendAt: number;
       try {
         if (!(await save(s, draft)))
           throw new Error("Couldn't save it to Drafts, so it wasn't sent. Check your connection and try again");
+        sendAt = Date.now() + delay * 1000;
         id = await invoke<number>("schedule_send", {
           account: s.account,
           draft,
           draftId: s.draftId,
-          sendAt: Date.now() + delay * 1000,
+          sendAt,
           ui: ui(s, f),
         });
       } catch (err) {
@@ -367,8 +369,10 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       }
       state = null;
       view.hide();
-      const sending = view.toast(`Sending in ${delay}s…`, {
-        ms: delay * 1000,
+      const remaining = () => Math.ceil((sendAt - Date.now()) / 1000);
+      if (remaining() <= 0) return;
+      const sending = view.toast(`Sending in ${remaining()}s…`, {
+        expiresAt: sendAt,
         action: {
           label: "Undo",
           run: () => {
@@ -380,11 +384,12 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
           },
         },
       });
-      let left = delay;
+
       // open: another toast may have replaced this one mid-countdown.
       const tick = setInterval(() => {
-        if (!sending.open || left <= 1) return clearInterval(tick);
-        sending.setMessage(`Sending in ${--left}s…`);
+        const left = remaining();
+        if (!sending.open || left <= 0) return clearInterval(tick);
+        sending.setMessage(`Sending in ${left}s…`);
       }, 1000);
       return;
     }
@@ -428,7 +433,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       state = null;
       view.hide();
       view.toast(`Scheduled for ${formatWhen(at)}`, {
-        ms: 6000,
+
         action: {
           label: "Undo",
           run: () =>

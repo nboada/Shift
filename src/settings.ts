@@ -27,7 +27,7 @@ export const DEFAULTS = {
     emailTextSize: 14,
     loadRemoteImages: false,
   },
-  notifications: { enabled: true, sound: true, onlyPeople: false },
+  notifications: { enabled: true, sound: true, onlyPeople: false, toastSeconds: 0 },
   scheduling: { laterTodayHours: 3, morning: "09:00", weekendDay: "saturday", nextWeekDay: "monday" },
   inbox: {
     view: "smart" as "smart" | "list",

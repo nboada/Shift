@@ -22,16 +22,16 @@ import {
 
 const SECTIONS: [string, string, string][] = [
   ["general", "General", "gear-six"],
-  ["appearance", "Appearance", "palette"],
   ["accounts", "Accounts", "user-circle"],
-  ["ai", "AI", "message-ai"],
-  ["notifications", "Notifications", "bell"],
-  ["scheduling", "Scheduling", "calendar-blank"],
   ["inbox", "Inbox", "tray"],
+  ["appearance", "Appearance", "palette"],
+  ["notifications", "Notifications", "bell"],
   ["composer", "Composer", "pencil-simple-line"],
-  ["accessibility", "Accessibility", "text-aa"],
-  ["swipes", "Swipes", "hand-swipe-left"],
+  ["scheduling", "Scheduling", "calendar-blank"],
   ["shortcuts", "Keyboard shortcuts", "keyboard"],
+  ["swipes", "Swipes", "hand-swipe-left"],
+  ["accessibility", "Accessibility", "text-aa"],
+  ["ai", "AI", "message-ai"],
 ];
 
 const SWIPE_ACTIONS: [string, string][] = [
@@ -423,6 +423,11 @@ const render: Record<string, () => string> = {
   },
 
   general: () =>
+    group(
+      "Reading",
+      row("Mark as read when opened", toggle("general.markReadOnOpen")) +
+        row("Ask before deleting", toggle("general.confirmDelete")),
+    ) +
     // iOS has no login items: the system decides when the app runs.
     (IS_IOS
       ? ""
@@ -447,11 +452,6 @@ const render: Record<string, () => string> = {
         ]),
         `Opened mail always loads from this ${DEVICE} instantly.`,
       ),
-    ) +
-    group(
-      "Reading",
-      row("Mark as read when opened", toggle("general.markReadOnOpen")) +
-        row("Ask before deleting", toggle("general.confirmDelete")),
     ) +
     // iOS updates come from the App Store.
     (IS_IOS
@@ -558,6 +558,20 @@ const render: Record<string, () => string> = {
         ),
     ) +
     group(
+      "In-app messages",
+      row(
+        "Toast duration",
+        select("notifications.toastSeconds", [
+          [0, "Automatic"],
+          [4, "4 seconds"],
+          [8, "8 seconds"],
+          [15, "15 seconds"],
+          [30, "30 seconds"],
+        ]),
+        "How long confirmations stay on screen. Set the Undo send window in Composer.",
+      ),
+    ) +
+    group(
       "",
       row(
         "Try it",
@@ -646,28 +660,6 @@ const render: Record<string, () => string> = {
 
   composer: () =>
     group(
-      "Replying",
-      // The phone always writes in its compose sheet and asks which reply each time.
-      (IS_IOS
-        ? ""
-        : row(
-            "Write replies",
-            segmented("composer.replyIn", [
-              ["inline", "In the email"],
-              ["window", "In a window"],
-            ]),
-            "Replies and forwards open under the email, or in a window like a new email.",
-          ) +
-          row(
-            "Default reply",
-            segmented("composer.defaultReply", [
-              ["reply", "Reply"],
-              ["all", "Reply all"],
-            ]),
-            "What R and ⌘R do. The other is always ⇧R.",
-          )) + row("Quote the original message", toggle("composer.quoteOriginal")),
-    ) +
-    group(
       "Sending",
       (ctx.accounts().length > 1
         ? row(
@@ -689,9 +681,32 @@ const render: Record<string, () => string> = {
             [5, "5s"],
             [10, "10s"],
             [20, "20s"],
+            [30, "30s"],
           ]),
           "Wait before sending so you can take it back.",
         ),
+    ) +
+    group(
+      "Replying",
+      // The phone always writes in its compose sheet and asks which reply each time.
+      (IS_IOS
+        ? ""
+        : row(
+            "Write replies",
+            segmented("composer.replyIn", [
+              ["inline", "In the email"],
+              ["window", "In a window"],
+            ]),
+            "Replies and forwards open under the email, or in a window like a new email.",
+          ) +
+          row(
+            "Default reply",
+            segmented("composer.defaultReply", [
+              ["reply", "Reply"],
+              ["all", "Reply all"],
+            ]),
+            "What the Reply shortcut does. Reply all uses the other reply action.",
+          )) + row("Quote the original message", toggle("composer.quoteOriginal")),
     ) +
     group(
       "Signature",

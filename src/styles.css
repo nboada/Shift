@@ -1367,7 +1367,7 @@ button.primary.small { padding: 5px 12px; font-size: 12.5px; }
 .toast-close:hover { color: var(--toast-text); background: var(--toast-fill); }
 /* How long Undo is still on offer: drains to nothing, paused while the pointer is on the toast. */
 .toast-timer { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--brand); transform-origin: left; animation: toast-drain var(--toast-ms, 8s) linear forwards; }
-.toast:hover .toast-timer { animation-play-state: paused; }
+.toast:not(.fixed-deadline):hover .toast-timer { animation-play-state: paused; }
 @keyframes toast-drain { to { transform: scaleX(0); } }
 @media (prefers-reduced-motion: reduce) { .toast-timer { display: none; } }
 

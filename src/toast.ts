@@ -1,3 +1,4 @@
+import { settings } from "./settings";
 import { iconClass } from "./icons";
 
 export type ToastOptions = {
@@ -6,6 +7,7 @@ export type ToastOptions = {
   action?: { label: string; run: () => void; key?: string };
   /** How long it stays up. Hovering pauses the countdown. */
   ms?: number;
+  expiresAt?: number;
   /** Picks the icon and its colour; `icon` overrides the icon. */
   kind?: "success" | "error" | "info";
   icon?: string;
@@ -35,7 +37,13 @@ function leave(el: HTMLElement) {
 /** The single toast at the bottom of the window. A new one replaces whatever is showing. */
 export function toast(
   msg: string,
-  { action, ms = action ? 8000 : 4000, kind = "info", icon = KIND_ICONS[kind] }: ToastOptions = {},
+  {
+    action,
+    ms = settings.notifications.toastSeconds * 1000 || (action ? 8000 : 4000),
+    expiresAt,
+    kind = "info",
+    icon = KIND_ICONS[kind],
+  }: ToastOptions = {},
 ): Toast {
   current?.close();
 
@@ -54,7 +62,7 @@ export function toast(
     if (action.key) btn.append(Object.assign(document.createElement("kbd"), { textContent: action.key }));
     btn.onclick = () => {
       close();
-      action.run();
+      if (expiresAt === undefined || Date.now() < expiresAt) action.run();
     };
     el.append(btn);
   }
@@ -96,11 +104,16 @@ export function toast(
     leave(el);
     if (current === state) current = null;
   }
-  el.onpointerenter = () => {
-    clearTimeout(state.timer);
-    left = Math.max(0, deadline - Date.now());
-  };
-  el.onpointerleave = () => arm(left);
+  if (expiresAt !== undefined) {
+    ms = Math.max(0, expiresAt - Date.now());
+    el.classList.add("fixed-deadline");
+  } else {
+    el.onpointerenter = () => {
+      clearTimeout(state.timer);
+      left = Math.max(0, deadline - Date.now());
+    };
+    el.onpointerleave = () => arm(left);
+  }
 
   document.body.append(el);
   el.showPopover();
