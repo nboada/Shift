@@ -708,16 +708,20 @@ fn thread_row(r: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
 /// `label = None` is All Mail; `ARCHIVE` is everything outside the Inbox (Gmail has no archive label).
 /// Spam and trash only show inside their own folders, like Gmail.
 pub fn threads(conn: &Connection, label: Option<&str>) -> Result<Vec<ThreadRow>> {
+    threads_up_to(conn, label, 1000)
+}
+
+pub fn threads_up_to(conn: &Connection, label: Option<&str>, limit: u32) -> Result<Vec<ThreadRow>> {
     let sql = format!(
         "SELECT {THREAD_COLS} FROM threads t
          WHERE (?1 IS NULL OR ?1 = 'ARCHIVE' OR EXISTS(SELECT 1 FROM thread_labels l WHERE l.thread_id = t.id AND l.label_id = ?1))
            AND (?1 IS NOT 'ARCHIVE' OR NOT EXISTS(
              SELECT 1 FROM thread_labels x WHERE x.thread_id = t.id AND x.label_id IN ('INBOX', 'DRAFT')))
            AND (?1 IN ('TRASH', 'SPAM') OR t.live = 1)
-         ORDER BY t.date DESC LIMIT 1000"
+         ORDER BY t.date DESC, t.id LIMIT ?2"
     );
     let mut st = conn.prepare_cached(&sql)?;
-    let rows = st.query_map([label], thread_row)?;
+    let rows = st.query_map(params![label, limit], thread_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 

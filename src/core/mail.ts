@@ -116,8 +116,11 @@ export function createMailCore(
   /** Bumped on every list load, so a slow result (a search, another mailbox) can't land after the user moved on. */
   let loadSeq = 0;
   let refreshQueued = false;
-  let loadingMore = false;
-  let loadMoreAfter = 0; // after a failure (offline), wait a minute rather than retry on every scroll
+  const loadingMore = new Set<string>();
+  const listLimits = new Map<string, number>();
+  const pageKey = () => JSON.stringify([mail.mailbox, mail.scope ?? mail.accounts.filter(a => accountSettings(a).unified)]);
+  const pageSize = 1000;
+  const loadMoreAfter = new Map<string, number>(); // after a failure (offline), wait a minute rather than retry on every scroll
   const noMore = new Set<string>();
   /** Messages of the open email and its neighbours, loaded ahead so moving on doesn't wait. */
   const nearby = new Map<string, Promise<Message[]>>();
@@ -239,7 +242,7 @@ export function createMailCore(
         return;
       }
       if (mail.search) return searchAccounts(mail.search, seq);
-      const list = await invoke<Thread[]>("threads", { label: mail.mailbox, accounts: mail.scope });
+      const list = await invoke<Thread[]>("threads", { label: mail.mailbox, accounts: mail.scope, limit: listLimits.get(pageKey()) ?? pageSize });
       if (seq !== loadSeq) return;
       mail.threads = mail.sortForInbox(list);
       emit({ type: "threads" });
@@ -258,18 +261,26 @@ export function createMailCore(
      * Older mail beyond what the first sync listed: fetched when the list is scrolled near its end, a page at a time per
      * account. Stops asking once the backend says there's nothing older for this mailbox and view.
      */
-    loadMore() {
-      const key = `${mail.mailbox}|${mail.scope?.join(",") ?? "all"}`;
-      if (loadingMore || mail.search || mail.mailbox === "SCHEDULED" || noMore.has(key) || Date.now() < loadMoreAfter)
-        return;
-      loadingMore = true;
-      return invoke<[number, boolean]>("load_more", { accounts: mail.scope, label: mail.mailbox })
-        .then(([added, more]) => {
-          if (!more) noMore.add(key);
-          if (added) mail.refresh();
-        })
-        .catch(() => void (loadMoreAfter = Date.now() + 60_000))
-        .finally(() => (loadingMore = false));
+    async loadMore() {
+      const key = pageKey();
+      if (loadingMore.has(key) || mail.search || mail.mailbox === "SCHEDULED" || Date.now() < (loadMoreAfter.get(key) ?? 0)) return;
+      loadingMore.add(key);
+      try {
+        const limit = listLimits.get(key) ?? pageSize;
+        if (mail.threads.length >= limit) {
+          listLimits.set(key, limit + pageSize);
+          await mail.loadThreads();
+          if (pageKey() !== key || mail.search || mail.threads.length > limit) return;
+        }
+        if (noMore.has(key)) return;
+        const [added, more] = await invoke<[number,boolean]>("load_more", {accounts: mail.scope, label: mail.mailbox});
+        if (!more) noMore.add(key);
+        if (added) mail.refresh();
+      } catch {
+        loadMoreAfter.set(key, Date.now() + 60_000);
+      } finally {
+        loadingMore.delete(key);
+      }
     },
 
     refresh() {

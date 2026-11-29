@@ -1509,6 +1509,7 @@ fn labels(s: tauri::State<State>, accounts: Option<Vec<String>>) -> R<Vec<db::La
 fn merged_threads(
     s: &State,
     accounts: Option<&[String]>,
+    limit: u32,
     query: impl Fn(&Connection) -> anyhow::Result<Vec<db::ThreadRow>>,
 ) -> anyhow::Result<Vec<db::ThreadRow>> {
     let mut rows = Vec::new();
@@ -1518,7 +1519,7 @@ fn merged_threads(
         rows.extend(found);
     }
     rows.sort_by_key(|t| std::cmp::Reverse(t.date));
-    rows.truncate(1000);
+    rows.truncate(limit as usize);
     Ok(rows)
 }
 
@@ -1526,15 +1527,22 @@ fn merged_threads(
 fn threads(
     s: tauri::State<State>,
     label: Option<String>,
+    limit: Option<u32>,
     accounts: Option<Vec<String>>,
 ) -> R<Vec<db::ThreadRow>> {
-    Ok(merged_threads(&s, accounts.as_deref(), |c| match &label {
-        None => db::threads(c, None),
-        Some(l) => match resolve_label(c, l)? {
-            Some(id) => db::threads(c, Some(&id)),
-            None => Ok(Vec::new()),
+    let limit = limit.unwrap_or(1000);
+    Ok(merged_threads(
+        &s,
+        accounts.as_deref(),
+        limit,
+        |c| match &label {
+            None => db::threads_up_to(c, None, limit),
+            Some(l) => match resolve_label(c, l)? {
+                Some(id) => db::threads_up_to(c, Some(&id), limit),
+                None => Ok(Vec::new()),
+            },
         },
-    })?)
+    )?)
 }
 
 /// This account's id for `label`: a merged `name:<name>` label is its label of that name, `None` when it has none.
@@ -2223,7 +2231,7 @@ async fn search(
     accounts: Option<Vec<String>>,
 ) -> R<Vec<db::ThreadRow>> {
     if s.demo {
-        return Ok(merged_threads(&s, accounts.as_deref(), |c| {
+        return Ok(merged_threads(&s, accounts.as_deref(), 1000, |c| {
             db::search_local(c, &query)
         })?);
     }
@@ -3062,7 +3070,7 @@ fn search_local(
     query: String,
     accounts: Option<Vec<String>>,
 ) -> R<Vec<db::ThreadRow>> {
-    Ok(merged_threads(&s, accounts.as_deref(), |c| {
+    Ok(merged_threads(&s, accounts.as_deref(), 1000, |c| {
         db::search_local(c, &query)
     })?)
 }

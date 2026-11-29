@@ -461,3 +461,18 @@ test("switching threads clears the previous reply context even when the new thre
   await expect(opening).rejects.toBeDefined();
   expect(core.messages).toEqual([]);
 });
+
+test("scrolling beyond 1000 cached conversations expands the local list before fetching remotely", async () => {
+  const row = { id:"t",labels:"INBOX",date:0 } as Thread;
+  const limits: number[] = [];
+  const core = createMailCore(async <T>(cmd: string, args?: Record<string, unknown>) => {
+    expect(cmd).toBe("threads");
+    const limit = Number(args?.limit);
+    limits.push(limit);
+    return Array.from({length:Math.min(limit,1050)},(_,i)=>({...row,id:String(i)})) as T;
+  }, () => {});
+  await core.loadThreads();
+  await core.loadMore();
+  expect(limits).toEqual([1000,2000]);
+  expect(core.threads.length).toBe(1050);
+});
