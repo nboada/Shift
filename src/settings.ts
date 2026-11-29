@@ -14,8 +14,15 @@ export const DEFAULT_WRITING_RULES = `- Write in a natural, direct and specific 
 - Never invent facts, opinions, dates, prices or commitments I haven't mentioned.`;
 
 export const DEFAULTS = {
-  /** `autoUpdate`: install new versions in the background (updates.rs) instead of offering them. */
-  general: { syncSeconds: 30, markReadOnOpen: true, openNextAfterMove: true, confirmDelete: false, autoUpdate: false },
+  /** `autoUpdate`: install new versions in the background (updates.rs) instead of offering them. `afterRemove`: what
+   * opens after archiving or deleting the open email. */
+  general: {
+    syncSeconds: 30,
+    markReadOnOpen: true,
+    afterRemove: "next" as "next" | "previous" | "list",
+    confirmDelete: false,
+    autoUpdate: false,
+  },
   appearance: {
     theme: "system" as "system" | "light" | "dark",
     density: "comfortable" as "comfortable" | "compact",

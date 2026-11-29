@@ -721,8 +721,15 @@ function removeAndAdvance(id: string) {
   const i = mail.threads.findIndex((t) => t.id === id);
   mail.threads = mail.threads.filter((t) => t.id !== id);
   if (id !== mail.selected) return renderThreads();
-  const next = mail.threads[Math.min(i, mail.threads.length - 1)];
-  if (next && settings.general.openNextAfterMove && app.dataset.view !== "list") openThread(next.id);
+  const after = settings.general.afterRemove;
+  // Past either end, the neighbour on the other side.
+  const next =
+    after === "list"
+      ? undefined
+      : after === "previous"
+        ? (mail.threads[i - 1] ?? mail.threads[i])
+        : mail.threads[Math.min(i, mail.threads.length - 1)];
+  if (next && app.dataset.view !== "list") openThread(next.id);
   else {
     clearReader();
     setView("list");

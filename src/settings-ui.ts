@@ -430,9 +430,13 @@ const render: Record<string, () => string> = {
         (IS_IOS
           ? ""
           : row(
-              "Open the next email after moving",
-              toggle("general.openNextAfterMove"),
-              "After archiving or deleting the open email, continue reading. Turn off to return to the list.",
+              "After archiving or deleting",
+              select("general.afterRemove", [
+                ["next", "Open the next email"],
+                ["previous", "Open the previous email"],
+                ["list", "Go back to the list"],
+              ]),
+              "Next is the older email below it; previous is the newer one above.",
             )) +
         row("Ask before deleting", toggle("general.confirmDelete")),
     ) +
