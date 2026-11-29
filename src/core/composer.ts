@@ -164,7 +164,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   /** Composers being sent or scheduled: a second ⌘↩ or tap during the first must not send the email twice. */
   const submitting = new WeakSet<ComposeState>();
   /** A forward's files still downloading; Send and Send later wait for them so the email doesn't go out without them. */
-  const pendingFiles = new WeakMap<ComposeState, Promise<void>>();
+  const pendingInputs = new WeakMap<ComposeState, Promise<void>>();
 
   /** Recipients and subject as each composer opened, so a reply's own don't count as written. */
   const openedWith = new WeakMap<ComposeState, Fields>();
@@ -207,7 +207,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     clearTimeout(timer);
     // drafts.update replaces the whole message, so every save re-uploads the files; with big ones, save less often.
     const bytes = state.attachments.reduce((n, f) => n + f.size, 0);
-    timer = setTimeout(() => void (hasContent() && save()), bytes > 1_000_000 ? 15_000 : 1500);
+    timer = setTimeout(() => void (hasContent() && saveCurrent()), bytes > 1_000_000 ? 15_000 : 1500);
   }
 
   /**
@@ -234,6 +234,13 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     );
     queue = saved;
     return saved;
+  }
+
+  async function saveCurrent() {
+    const s = state;
+    if (!s) return false;
+    if (pendingInputs.has(s)) await pendingInputs.get(s);
+    return state === s && save(s);
   }
 
   const ui = (s: ComposeState, f: Fields) => ({ fields: f, opts: { title: s.title, context: s.context } });
@@ -264,15 +271,19 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     const s = state;
     await view.show(f, s);
     // One reopened after a failed save was already written in: nothing in it was there to begin with.
-    if (state === s && !opts.touched) openedWith.set(s, fields());
+    if (state !== s) return;
+    if (!opts.touched) openedWith.set(s, fields());
     view.error("");
-    view.status(state.draftId ? "Saved" : "");
+    view.status(s.draftId ? "Saved" : "");
+    return s;
   }
 
   /** Closes the composer, keeping the draft (default) or deleting it. */
   async function close(discard = false) {
     const s = state;
-    if (!s) return;
+    if (!s || submitting.has(s)) return;
+    if (pendingInputs.has(s)) await pendingInputs.get(s);
+    if (state !== s) return;
     const keep = !discard && hasContent();
     const draft = keep ? payload(s) : null;
     const f = fields();
@@ -323,23 +334,24 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     return bad ? `Check this address: ${bad}` : "";
   }
 
-  /** Waits for a forward's files, saying so while it does. */
-  async function filesReady(s: ComposeState) {
-    const pending = pendingFiles.get(s);
-    if (!pending) return;
-    view.error("Attaching files…");
-    await pending;
-    view.error("");
+  function prepare(s: ComposeState, work: () => Promise<void>) {
+    const next = (pendingInputs.get(s) ?? Promise.resolve()).then(async () => {
+      if (state === s) await work();
+    }).finally(() => {
+      if (pendingInputs.get(s) === next) pendingInputs.delete(s);
+    });
+    pendingInputs.set(s, next);
+    return next;
   }
 
   async function send() {
     const s = state;
     if (!s || submitting.has(s)) return;
-    const problem = recipientProblem(fields());
-    if (problem) return view.error(problem);
     submitting.add(s);
-    await filesReady(s);
+    await pendingInputs.get(s);
     if (state !== s) return void submitting.delete(s);
+    const problem = recipientProblem(fields());
+    if (problem) { submitting.delete(s); return view.error(problem); }
     const draft = payload(s);
     const f = fields();
     // Let any pending save finish first, so it can't recreate the draft after it's been sent.
@@ -412,12 +424,12 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   async function schedule(at: Date): Promise<boolean> {
     const s = state;
     if (!s || submitting.has(s)) return false;
-    const problem = recipientProblem(fields());
-    if (problem) return (view.error(problem), false);
-    if (!(at.getTime() > Date.now())) return (view.error("Pick a time in the future"), false);
     submitting.add(s);
-    await filesReady(s);
+    await pendingInputs.get(s);
     if (state !== s) return (submitting.delete(s), false);
+    const problem = recipientProblem(fields());
+    if (problem) { submitting.delete(s); return (view.error(problem), false); }
+    if (!(at.getTime() > Date.now())) { submitting.delete(s); return (view.error("Pick a time in the future"), false); }
     const draft = payload(s);
     const f = fields();
     // Saved to Gmail Drafts first, so the email is safe there (and visible on other devices) until it goes out.
@@ -455,7 +467,9 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   async function addFiles(list: Iterable<File>, read: (f: File) => Promise<OutFile> = readFile) {
     const s = state;
     if (!s) return;
-    for (const file of list) {
+    const files = Array.from(list);
+    return prepare(s, async () => {
+    for (const file of files) {
       const tooBig = checkSize(s.attachments, file.size);
       if (tooBig) {
         view.error(tooBig);
@@ -463,11 +477,12 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       }
       const f = await read(file).catch(() => null);
       if (state !== s) return;
-      if (!f) continue;
+      if (!f) { view.error(`Couldn't attach ${file.name}`); continue; }
       s.attachments.push(f);
       view.files();
       touch();
     }
+    });
   }
 
   function removeFile(i: number) {
@@ -497,16 +512,11 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     }
   }
 
-  /** Adds `m`'s files to the open composer (a forward, a reopened draft). Send waits for them (`pendingFiles`). */
+  /** Adds `m`'s files to the open composer (a forward, a reopened draft). Send waits for them (`pendingInputs`). */
   function attachFrom(m: Message, account: string) {
     const s = state;
     if (!s) return Promise.resolve();
-    const files = downloadFiles(s, m, account);
-    pendingFiles.set(
-      s,
-      files.finally(() => pendingFiles.delete(s)),
-    );
-    return files;
+    return prepare(s, () => downloadFiles(s, m, account));
   }
 
   /** Replies to or forwards `last`: the newest message, or the one whose own buttons were clicked. */
@@ -528,7 +538,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
         },
         { title: "Forward", inline, account },
       );
-      return opened.then(() => attachFrom(last, account));
+      return opened.then((s) => s && state === s ? attachFrom(last, account) : undefined);
     }
     const mine = !notMe(last.sender);
     const primary = mine ? splitAddresses(last.recipients) : [last.reply_to || last.sender];
@@ -566,11 +576,12 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     const account = mail.threads.find((t) => t.id === id)?.account ?? mail.defaultAccount();
     const lookup = invoke<[string, string, string] | null>("find_draft", { account, thread: id }).catch(() => null);
     const msgs = await invoke<Message[]>("thread", { account, id }).catch(() => [] as Message[]);
-    // The draft is the newest message in its conversation; a reply draft answers the one before it.
-    const m = msgs.at(-1);
+    const drafts = msgs.filter(m => m.draft);
+    const foundMessage = drafts.length === 1 ? undefined : (await lookup)?.[1];
+    const m = drafts.length === 1 ? drafts[0] : msgs.find(m => m.id === foundMessage);
     if (!m) return false;
-    const earlier = msgs.at(-2);
-    await open(
+    const earlier = msgs.slice(0,msgs.indexOf(m)).filter(m => !m.draft).at(-1);
+    const s = await open(
       { to: m.recipients, cc: m.cc, subject: m.subject, body: m.html ?? textToHtml(m.text ?? "") },
       {
         title: "Draft",
@@ -580,11 +591,10 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
         context: earlier ? { thread_id: id, in_reply_to: earlier.message_id, references: m.refs } : null,
       },
     );
-    const s = state;
     if (!s) return true;
-    queue = queue.then(async () => {
+    void prepare(s, async () => {
       const found = await lookup;
-      if (!found) {
+      if (!found || found[1] !== m.id) {
         if (state === s) view.error(`Couldn't find this draft ${view.where()}; saving makes a new one.`);
         return;
       }
@@ -594,8 +604,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       view.status("Saved");
       if (bcc && !fields().bcc) {
         setBcc(bcc);
-        // A save made before the Bcc arrived went out without it.
-        if (s.touched) touch();
+
       }
     });
     void attachFrom(m, account);
@@ -641,7 +650,9 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   /** Saves an open draft before the app quits, putting a scheduled email being edited back on its schedule. */
   async function flush() {
     const s = state;
-    if (!s || !hasContent()) return;
+    if (!s) return;
+    if (pendingInputs.has(s)) await pendingInputs.get(s);
+    if (state !== s || !hasContent()) return;
     const draft = payload(s);
     const f = fields();
     if ((await save(s, draft)) && s.resumeAt && s.resumeAt > Date.now()) await resume(s, draft, f).catch(() => {});
@@ -677,7 +688,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     close,
     write,
     touch,
-    save: () => save(),
+    save: saveCurrent,
     hasContent,
     setAccount,
     send,
