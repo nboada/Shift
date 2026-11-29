@@ -226,7 +226,9 @@ pub fn release(conn: &Connection, id: i64, error: &str) -> Result<()> {
 /// Every scheduled email, soonest first; with `due_by`, only those due by then.
 pub fn scheduled(conn: &Connection, due_by: Option<i64>) -> Result<Vec<ScheduledRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, draft_id, send_at, draft, ui, sending, error FROM scheduled WHERE ?1 IS NULL OR send_at <= ?1 ORDER BY send_at",
+        "SELECT id, draft_id, send_at,
+         CASE WHEN ?1 IS NULL THEN json_object('to',coalesce(json_extract(ui,'$.fields.to'),json_extract(draft,'$.to'),'')) ELSE draft END,
+         ui, sending, error FROM scheduled WHERE ?1 IS NULL OR send_at <= ?1 ORDER BY send_at",
     )?;
     let rows = stmt.query_map([due_by], |r| {
         let json = |i| {
@@ -1159,12 +1161,16 @@ mod tests {
     #[test]
     fn scheduled_due_and_reschedule() {
         let conn = open(std::path::Path::new(":memory:")).unwrap();
-        let d = serde_json::json!({"to": "a@b.c"});
+        let d = serde_json::json!({"to": "a@b.c", "attachments":[{"data":"YQ=="}]});
         let ui = serde_json::json!({});
         let early = add_scheduled(&conn, Some("d1"), 100, &d, &ui).unwrap();
         let late = add_scheduled(&conn, None, 300, &d, &ui).unwrap();
         assert_eq!(scheduled(&conn, Some(200)).unwrap().len(), 1);
-        assert_eq!(scheduled(&conn, None).unwrap()[0].draft["to"], "a@b.c");
+        assert_eq!(
+            scheduled(&conn, None).unwrap()[0].draft,
+            serde_json::json!({"to":"a@b.c"})
+        );
+        assert_eq!(scheduled(&conn, Some(200)).unwrap()[0].draft, d);
         reschedule(&conn, late, Some(50)).unwrap();
         assert_eq!(scheduled(&conn, Some(200)).unwrap()[0].id, late);
         reschedule(&conn, early, None).unwrap();

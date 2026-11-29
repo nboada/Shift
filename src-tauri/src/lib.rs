@@ -2672,16 +2672,14 @@ fn take_scheduled(s: tauri::State<State>, account: String, id: i64) -> R<serde_j
 fn scheduled(s: tauri::State<State>, accounts: Option<Vec<String>>) -> R<Vec<db::ScheduledRow>> {
     let mut all = Vec::new();
     for a in s.scope(accounts.as_deref())? {
-        all.extend(db::scheduled(&a.db(), None)?.into_iter().map(|mut r| {
-            // Sent to the UI on every refresh, so without file contents (`scheduled_files`).
-            if let Some(d) = r.draft.as_object_mut() {
-                d.remove("attachments");
-            }
-            db::ScheduledRow {
-                account: a.email.clone(),
-                ..r
-            }
-        }));
+        all.extend(
+            db::scheduled(&a.db(), None)?
+                .into_iter()
+                .map(|r| db::ScheduledRow {
+                    account: a.email.clone(),
+                    ..r
+                }),
+        );
     }
     all.sort_by_key(|r| r.send_at);
     Ok(all)
