@@ -62,8 +62,9 @@ export async function smoke(mail: MailCore, draw: () => void) {
     await wait('#reader [data-code="482913"]');
     await click("#settings-btn");
     await click("[data-section=general]");
-    const next = await wait<HTMLInputElement>('[data-path="general.openNextAfterMove"]');
-    if (next.checked) next.click();
+    await click('[data-dropdown="general.afterRemove"]');
+    await click('.dropdown-menu [role=option][data-i="2"]');
+    if (settings.general.afterRemove !== "list") throw Error("after archiving");
     await click("#settings-close");
     await click("button[data-action=archive]");
     await wait("#app[data-view=list]");
