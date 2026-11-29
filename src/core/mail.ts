@@ -115,6 +115,7 @@ export function createMailCore(
 
   /** Bumped on every list load, so a slow result (a search, another mailbox) can't land after the user moved on. */
   let loadSeq = 0;
+  let labelSeq = 0;
   let refreshQueued = false;
   const loadingMore = new Set<string>();
   const listLimits = new Map<string, number>();
@@ -198,12 +199,17 @@ export function createMailCore(
     },
 
     async loadLabels() {
-      const labels = await invoke<Label[]>("labels", { accounts: mail.scope });
-      mail.labels = labels;
-      mail.userLabels = labels.filter((l) => l.kind === "user");
+      const seq = ++labelSeq;
+      const scope = mail.scope;
       const perAccount = await Promise.all(
         mail.accounts.map(async (a) => [a, await invoke<Label[]>("labels", { accounts: [a] })] as const),
       );
+      if (seq !== labelSeq || scope !== mail.scope) return;
+      const scoped = scope?.length === 1 ? perAccount.find(([a]) => a === scope[0])?.[1] : undefined;
+      const labels = scoped ?? await invoke<Label[]>("labels", { accounts: scope });
+      if (seq !== labelSeq || scope !== mail.scope) return;
+      mail.labels = labels;
+      mail.userLabels = labels.filter((l) => l.kind === "user");
       mail.accountLabels = new Map(perAccount.map(([a, list]) => [a, list.filter((l) => l.kind === "user")]));
       mail.accountUnread = new Map(perAccount.map(([a, list]) => [a, new Map(list.map((l) => [l.id, l.unread]))]));
       emit({ type: "labels" });
@@ -449,6 +455,7 @@ export function createMailCore(
     },
 
     openMailbox(id: string | null) {
+      loadSeq++;
       mail.mailbox = id;
       mail.keptUnread.clear();
       mail.search = null;

@@ -2058,6 +2058,9 @@ function showMailbox(id: string | null, account: string | null) {
 }
 
 function openMailbox(id: string | null) {
+  clearTimeout(liveTimer);
+  liveSeq++;
+  closeSuggest();
   // An account row's folder stays open, so the selected row stays in view.
   if (multi() && scopedAccount() && SYSTEM.some(([s]) => s === id) && settings.sidebar.expanded[0] !== boxKey(id))
     setSetting("sidebar.expanded", [boxKey(id)]);
@@ -2214,8 +2217,7 @@ function pickSuggestion(form: HTMLFormElement, i: number) {
   form.requestSubmit();
 }
 
-async function runLive(form: HTMLFormElement, value: string) {
-  const seq = ++liveSeq;
+async function runLive(form: HTMLFormElement, value: string, seq: number) {
   const [rows, senders] = await Promise.all([
     invoke<Thread[]>("search_local", { query: value, accounts: mail.scope }),
     invoke<string[]>("suggest_senders", { query: value, accounts: mail.scope }),
@@ -2230,11 +2232,11 @@ async function runLive(form: HTMLFormElement, value: string) {
 searchInputs.forEach((input) => {
   const form = input.closest("form")!;
   input.addEventListener("input", () => {
+    const seq = ++liveSeq;
     clearTimeout(liveTimer);
     searchInputs.forEach((i) => i !== input && (i.value = input.value));
     const value = input.value.trim();
     if (!value) {
-      liveSeq++;
       closeSuggest();
       if (mail.search !== null) {
         mail.search = null;
@@ -2243,7 +2245,7 @@ searchInputs.forEach((input) => {
       }
       return;
     }
-    liveTimer = window.setTimeout(() => runLive(form, value), 60);
+    liveTimer = window.setTimeout(() => runLive(form, value, seq), 60);
   });
   input.addEventListener("keydown", (e) => {
     if (!suggestions.length) return;
@@ -2270,17 +2272,19 @@ document.querySelectorAll<HTMLFormElement>(".search").forEach((form) =>
     searchInputs.forEach((i) => i !== input && (i.value = input.value));
     const value = input.value.trim();
     clearTimeout(liveTimer);
-    liveSeq++;
+    const seq = ++liveSeq;
     closeSuggest();
     if (!value) return;
     mail.search = value;
     clearReader();
     try {
-      mail.threads = await invoke<Thread[]>("search_local", { query: value, accounts: mail.scope });
-      renderThreads();
+      const rows = await invoke<Thread[]>("search_local", { query: value, accounts: mail.scope });
+      if (seq !== liveSeq) return;
+      mail.showResults(value, rows);
       $("#list-title").textContent = searchingTitle(value);
       await mail.loadThreads();
     } catch (err) {
+      if (seq !== liveSeq) return;
       // Offline or Gmail error: keep the results already showing (this Mac's, and any account that answered).
       renderThreads();
       toast(`Some results may be missing: ${err}`);

@@ -476,3 +476,16 @@ test("scrolling beyond 1000 cached conversations expands the local list before f
   expect(limits).toEqual([1000,2000]);
   expect(core.threads.length).toBe(1050);
 });
+
+test("a slow label request from the last scope cannot replace the current counts", async () => {
+  const {core, backend, events} = setup();
+  backend.delays.set(`labels ${ANA}`, 30);
+  core.setScope([ANA]);
+  const first = core.loadLabels();
+  backend.delays.clear();
+  core.setScope([WORK]);
+  await core.loadLabels();
+  await first;
+  expect(events.filter(e => e.type === "labels")).toHaveLength(1);
+  expect(backend.calls.filter(c => c === "labels")).toHaveLength(4);
+});
