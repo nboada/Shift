@@ -581,7 +581,7 @@ const render: Record<string, () => string> = {
           [15, "15 seconds"],
           [30, "30 seconds"],
         ]),
-        "How long confirmations stay on screen. Set the Undo send window in Composer.",
+        "How long confirmations with Undo stay on screen; other messages stay half as long, and hovering keeps any of them up. Set the Undo send window in Composer.",
       ),
     ) +
     group(

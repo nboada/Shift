@@ -1,12 +1,13 @@
-import { settings } from "./settings";
 import { iconClass } from "./icons";
+import { settings } from "./settings";
 
 export type ToastOptions = {
   /** One button next to the message (Undo, Restart), with its shortcut if it has one. It closes the toast before
    * running, and a thin line drains along the bottom while it's still on offer. */
   action?: { label: string; run: () => void; key?: string };
-  /** How long it stays up. Hovering pauses the countdown. */
+  /** How long it stays up (`toastMs` by default). Hovering pauses the countdown. */
   ms?: number;
+  /** A hard deadline (Undo send): the toast closes then, hovered or not, and its button stops working. */
   expiresAt?: number;
   /** Picks the icon and its colour; `icon` overrides the icon. */
   kind?: "success" | "error" | "info";
@@ -34,16 +35,14 @@ function leave(el: HTMLElement) {
   );
 }
 
+/** `seconds`: Settings → Notifications → "Toast duration", 0 for automatic. Toasts without a button stay half as long. */
+export const toastMs = (withAction: boolean, seconds = settings.notifications.toastSeconds) =>
+  seconds ? (withAction ? seconds * 1000 : Math.max(4000, seconds * 500)) : withAction ? 8000 : 4000;
+
 /** The single toast at the bottom of the window. A new one replaces whatever is showing. */
 export function toast(
   msg: string,
-  {
-    action,
-    ms = settings.notifications.toastSeconds * 1000 || (action ? 8000 : 4000),
-    expiresAt,
-    kind = "info",
-    icon = KIND_ICONS[kind],
-  }: ToastOptions = {},
+  { action, ms = toastMs(!!action), expiresAt, kind = "info", icon = KIND_ICONS[kind] }: ToastOptions = {},
 ): Toast {
   current?.close();
 
