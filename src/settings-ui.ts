@@ -21,17 +21,17 @@ import {
   signatureFor,
 } from "./settings";
 
-const SECTIONS: [string, string, string][] = [
+/** Most used first, related options together, and AI (keys, mail sent to a provider) last. */
+export const SETTINGS_SECTIONS: [string, string, string][] = [
   ["general", "General", "gear-six"],
   ["accounts", "Accounts", "user-circle"],
   ["inbox", "Inbox", "tray"],
-  ["appearance", "Appearance", "palette"],
-  ["notifications", "Notifications", "bell"],
   ["composer", "Composer", "pencil-simple-line"],
-  ["scheduling", "Scheduling", "calendar-blank"],
+  ["notifications", "Notifications", "bell"],
+  ["appearance", "Appearance", "palette"],
+  ["accessibility", "Accessibility", "text-aa"],
   ["shortcuts", "Keyboard shortcuts", "keyboard"],
   ["swipes", "Swipes", "hand-swipe-left"],
-  ["accessibility", "Accessibility", "text-aa"],
   ["ai", "AI", "message-ai"],
 ];
 
@@ -440,17 +440,6 @@ const render: Record<string, () => string> = {
             )) +
         row("Ask before deleting", toggle("general.confirmDelete")),
     ) +
-    // iOS has no login items: the system decides when the app runs.
-    (IS_IOS
-      ? ""
-      : group(
-          "Startup",
-          row(
-            "Open Shift at login",
-            `<input type="checkbox" class="switch" role="switch" id="open-at-login" />`,
-            "Starts hidden in the Dock, so new mail notifications arrive without opening a window.",
-          ),
-        )) +
     group(
       "Sync",
       row(
@@ -465,6 +454,17 @@ const render: Record<string, () => string> = {
         `Opened mail always loads from this ${DEVICE} instantly.`,
       ),
     ) +
+    // iOS has no login items: the system decides when the app runs.
+    (IS_IOS
+      ? ""
+      : group(
+          "Startup",
+          row(
+            "Open Shift at login",
+            `<input type="checkbox" class="switch" role="switch" id="open-at-login" />`,
+            "Starts hidden in the Dock, so new mail notifications arrive without opening a window.",
+          ),
+        )) +
     // iOS updates come from the App Store.
     (IS_IOS
       ? ""
@@ -599,40 +599,6 @@ const render: Record<string, () => string> = {
       ),
     ),
 
-  scheduling: () =>
-    group(
-      "Send later",
-      row(
-        "Later today",
-        select("scheduling.laterTodayHours", [
-          [1, "In 1 hour"],
-          [2, "In 2 hours"],
-          [3, "In 3 hours"],
-          [4, "In 4 hours"],
-        ]),
-      ) +
-        row(
-          "Mornings start at",
-          `<input type="time" data-path="scheduling.morning" value="${esc(settings.scheduling.morning)}" />`,
-          "Used for Tomorrow, This weekend and Next week.",
-        ) +
-        row(
-          "This weekend",
-          segmented("scheduling.weekendDay", [
-            ["saturday", "Saturday"],
-            ["sunday", "Sunday"],
-          ]),
-        ) +
-        row(
-          "Next week",
-          segmented("scheduling.nextWeekDay", [
-            ["monday", "Monday"],
-            ["sunday", "Sunday"],
-          ]),
-        ),
-    ) +
-    `<p class="hint">Scheduled emails wait in Gmail Drafts and are sent by Shift, so it needs to be open at the send time. If it isn't, they go out the next time it opens.</p>`,
-
   inbox: () =>
     group(
       "Layout",
@@ -678,23 +644,26 @@ const render: Record<string, () => string> = {
   composer: () =>
     group(
       "Sending",
-      (ctx.accounts().length > 1
-        ? row(
-            "Send new emails from",
-            select("composer.defaultFrom", [
-              ["", "First account"],
-              ...ctx
-                .accounts()
-                .map((a): [string, string] => [a, accountSettings(a).title ? `${accountSettings(a).title} (${a})` : a]),
-            ]),
-            "When viewing all accounts. Replies are sent from the account the email came to.",
-          )
-        : "") +
-        row(
-          "Check before sending",
-          toggle("composer.checkBeforeSend"),
-          "Asks first when an email has no subject, or mentions an attachment that isn't there.",
-        ) +
+      row(
+        "Check before sending",
+        toggle("composer.checkBeforeSend"),
+        "Asks first when an email has no subject, or mentions an attachment that isn't there.",
+      ) +
+        (ctx.accounts().length > 1
+          ? row(
+              "Send new emails from",
+              select("composer.defaultFrom", [
+                ["", "First account"],
+                ...ctx
+                  .accounts()
+                  .map((a): [string, string] => [
+                    a,
+                    accountSettings(a).title ? `${accountSettings(a).title} (${a})` : a,
+                  ]),
+              ]),
+              "When viewing all accounts. Replies are sent from the account the email came to.",
+            )
+          : "") +
         row(
           "Undo send",
           segmented("composer.undoSendSeconds", [
@@ -714,20 +683,20 @@ const render: Record<string, () => string> = {
       (IS_IOS
         ? ""
         : row(
-            "Write replies",
-            segmented("composer.replyIn", [
-              ["inline", "In the email"],
-              ["window", "In a window"],
-            ]),
-            "Replies and forwards open under the email, or in a window like a new email.",
-          ) +
-          row(
             "Default reply",
             segmented("composer.defaultReply", [
               ["reply", "Reply"],
               ["all", "Reply all"],
             ]),
             "What the Reply shortcut does. Reply all uses the other reply action.",
+          ) +
+          row(
+            "Write replies",
+            segmented("composer.replyIn", [
+              ["inline", "In the email"],
+              ["window", "In a window"],
+            ]),
+            "Replies and forwards open under the email, or in a window like a new email.",
           )) + row("Quote the original message", toggle("composer.quoteOriginal")),
     ) +
     group(
@@ -738,12 +707,44 @@ const render: Record<string, () => string> = {
           ["text", "Plain text"],
           ["html", "HTML"],
         ]),
-        "Added to new emails, replies and forwards.",
+        "Added to new emails, replies and forwards. Each account can have its own, in Accounts.",
       ) +
         signatureFields(
           signatureFor(undefined),
           (f) => `data-path="composer.${f === "html" ? "signatureHtml" : "signature"}"`,
         ),
+    ) +
+    group(
+      "Send later",
+      row(
+        "Later today",
+        select("scheduling.laterTodayHours", [
+          [1, "In 1 hour"],
+          [2, "In 2 hours"],
+          [3, "In 3 hours"],
+          [4, "In 4 hours"],
+        ]),
+      ) +
+        row(
+          "Mornings start at",
+          `<input type="time" data-path="scheduling.morning" value="${esc(settings.scheduling.morning)}" />`,
+          "Used for Tomorrow, This weekend and Next week.",
+        ) +
+        row(
+          "This weekend",
+          segmented("scheduling.weekendDay", [
+            ["saturday", "Saturday"],
+            ["sunday", "Sunday"],
+          ]),
+        ) +
+        row(
+          "Next week",
+          segmented("scheduling.nextWeekDay", [
+            ["monday", "Monday"],
+            ["sunday", "Sunday"],
+          ]),
+        ) +
+        `<p class="group-note">Scheduled emails wait in Drafts and are sent by Shift, so it needs to be open at the send time. If it isn't, they go out the next time it opens.</p>`,
     ),
 
   accessibility: () =>
@@ -828,7 +829,7 @@ function show(section: string) {
   root()
     .querySelectorAll<HTMLElement>("[data-section]")
     .forEach((b) => b.classList.toggle("active", b.dataset.section === section));
-  document.getElementById("settings-title")!.textContent = SECTIONS.find(([id]) => id === section)![1];
+  document.getElementById("settings-title")!.textContent = SETTINGS_SECTIONS.find(([id]) => id === section)![1];
   const back = root().querySelector(".settings-back span");
   if (back) back.textContent = accountOpen && section === "accounts" ? "Accounts" : "Settings";
   panel().innerHTML = render[section]();
@@ -870,7 +871,7 @@ function searchIndex(): Hit[] {
     });
   };
   accountOpen = null;
-  for (const [section] of SECTIONS) {
+  for (const [section] of SETTINGS_SECTIONS) {
     if (IS_IOS && section === "shortcuts") continue;
     read(section, render[section]());
   }
@@ -884,7 +885,7 @@ function searchIndex(): Hit[] {
 
 /** Where a result sits: "Composer · Signature", "Accounts · Personal · Signature". */
 function hitPlace(h: Hit) {
-  const section = SECTIONS.find(([s]) => s === h.section)![1];
+  const section = SETTINGS_SECTIONS.find(([s]) => s === h.section)![1];
   const account = h.account ? accountSettings(h.account).title || h.account : "";
   return [section, account, h.group].filter(Boolean).join(" · ");
 }
@@ -1138,7 +1139,7 @@ export function initSettings(c: Ctx) {
       ? `<header class="settings-nav-head"><h2>Settings</h2><button id="settings-close" class="settings-done">Done</button></header>`
       : `<button id="settings-close" class="icon settings-close" data-tip="Close (Esc)"><i class="ti ti-x"></i></button>`) +
     `<label class="settings-search"><i class="${iconClass("magnifying-glass")}" aria-hidden="true"></i><input id="settings-search" type="search" placeholder="Search" aria-label="Search settings" spellcheck="false" autocomplete="off" /></label>` +
-    SECTIONS.filter(([id]) => !(IS_IOS && id === "shortcuts"))
+    SETTINGS_SECTIONS.filter(([id]) => !(IS_IOS && id === "shortcuts"))
       .map(
         ([id, label, icon]) =>
           `<button data-section="${id}"><i class="${iconClass(icon)}"></i><span>${label}</span>${IS_IOS ? `<i class="${iconClass("caret-right")}" aria-hidden="true"></i>` : ""}</button>`,

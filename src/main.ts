@@ -20,7 +20,7 @@ import {
   signatureFor,
   stepZoom,
 } from "./settings";
-import { closeSettings, initSettings, openSettings, settingsOpen } from "./settings-ui";
+import { SETTINGS_SECTIONS, closeSettings, initSettings, openSettings, settingsOpen } from "./settings-ui";
 import { arrange } from "./sidebar";
 import { textToHtml } from "./compose";
 import { createEditor, foldReplyQuote } from "./editor";
@@ -2461,17 +2461,7 @@ function paletteCommands(): Command[] {
       (l): Command => ({ label: `Go to ${l.name}`, icon: "tag", group: "Go to", run: () => openMailbox(l.id) }),
     ),
   ];
-  const sections: [string, string, string][] = [
-    ["general", "General", "gear-six"],
-    ["appearance", "Appearance", "palette"],
-    ["accounts", "Accounts", "user-circle"],
-    ["ai", "AI", "message-ai"],
-    ["inbox", "Inbox", "tray"],
-    ["composer", "Composer", "pencil-simple-line"],
-    ["accessibility", "Accessibility", "text-aa"],
-    ["swipes", "Swipes", "hand-swipe-left"],
-    ["shortcuts", "Keyboard shortcuts", "keyboard"],
-  ];
+  const sections = SETTINGS_SECTIONS;
   return [
     ...email,
     {

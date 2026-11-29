@@ -17,9 +17,9 @@ The branch passes the automated checks and the native demo exercises the core re
 
 ## Preferences
 
-Notifications offers Automatic, 4, 8, 15 or 30 seconds for toasts. Automatic preserves four seconds for ordinary messages and eight for actions. The independent Undo send delay is Off, 3, 5, 10, 20 or 30 seconds, with a three-second default. Its countdown follows the scheduled delivery deadline. General controls whether moving an open email advances to the next one. Appearance makes sender-domain logo lookup opt-in.
+Notifications → Toast duration offers Automatic, 4, 8, 15 or 30 seconds for toasts with Undo; toasts without a button stay half as long (at least four seconds), and Automatic keeps eight and four. Hovering pauses a toast. The independent Undo send delay (Composer → Sending) is Off, 3, 5, 10, 20 or 30 seconds, with a three-second default; its countdown follows the scheduled delivery deadline and closes when the email goes. General → Reading → After archiving or deleting opens the next or previous email, or returns to the list. Composer → Check before sending asks first about a missing subject or a mentioned attachment that isn't there. Appearance makes sender-domain logo lookup opt-in.
 
-Settings order is **General → Accounts → Inbox → Appearance → Notifications → Composer → Scheduling → Keyboard shortcuts → Swipes → Accessibility → AI**. Reading controls lead General, sending leads Composer, and account removal and updates follow everyday controls in their sections.
+Settings order is **General → Accounts → Inbox → Composer → Notifications → Appearance → Accessibility → Keyboard shortcuts → Swipes → AI**: most used first, related options together, and AI (keys, mail sent to a provider) last. Scheduling's options are Composer → Send later. General runs Reading, Sync, Startup, Updates; Composer runs Sending, Replying, Signature, Send later. Account removal stays last in each account. The ⌘K palette lists the same sections.
 
 ## Security
 

@@ -5,7 +5,7 @@ const DAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", 
 export const formatWhen = (d: Date) =>
   d.toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
 
-/** The quick send-later times from Settings → Scheduling, soonest first, without duplicates. */
+/** The quick send-later times from Settings → Composer → Send later, soonest first, without duplicates. */
 export function quickTimes(now: Date, s: Settings["scheduling"]) {
   const [h, m] = s.morning.split(":").map(Number);
   /** The next given weekday strictly after today, at the morning time. */
