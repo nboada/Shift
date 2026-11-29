@@ -764,7 +764,7 @@ function act(action: string, id = mail.selected) {
           message: `“${t.subject || "(no subject)"}” will move to Trash.`,
           confirm: "Delete",
           danger: true,
-        }).then((yes) => yes && act("trashNow", t.id));
+        }).then((yes) => void (yes && act("trashNow", t.id)));
         return;
       }
       return act("trashNow", t.id);
@@ -1642,6 +1642,13 @@ composeForm.addEventListener("submit", (e) => {
   e.preventDefault();
   void compose.send();
 });
+// Return in a field would submit the form, and send a half-written email: in Subject it moves to the body instead.
+// ⌘↩ still sends.
+composeForm.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || e.metaKey || e.ctrlKey || !(e.target instanceof HTMLInputElement)) return;
+  e.preventDefault();
+  if (e.target === subjectInput) editor.commands.focus("start");
+});
 
 // ---- Send later: the clock next to Send, and the Scheduled view.
 
@@ -2019,14 +2026,19 @@ for (const grip of composer.querySelectorAll<HTMLElement>(".resize-edge")) {
 
 /** Escape: closes an empty composer, otherwise asks whether to keep the draft. A second Escape discards it. */
 async function escapeComposer() {
+  if (!laterPanel.hidden) return closeLater();
   if (!compose.hasContent()) return compose.close();
   if (askOpen()) return;
+  // A draft reopened from Drafts or Scheduled is already kept: a second Esc mustn't delete it without asking.
+  const saved = !!(compose.state?.thread || compose.state?.resumeAt);
   const choice = await askChoice({
     title: "Close this email?",
-    message: "Save it to Drafts to finish later, or press Esc again to discard it.",
+    message: saved
+      ? "Keep it in Drafts to finish later, or discard it."
+      : "Save it to Drafts to finish later, or press Esc again to discard it.",
     confirm: "Save draft",
     alt: "Discard",
-    escapeIsAlt: true,
+    escapeIsAlt: !saved,
   });
   if (choice === "ok") return compose.close();
   if (choice === "alt") return compose.close(true);

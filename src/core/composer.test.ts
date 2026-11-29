@@ -625,3 +625,66 @@ test("Check before sending asks first, and going back keeps the email open", asy
   expect(asked).toHaveLength(2);
   expect(backend.of("send")).toHaveLength(2);
 });
+
+test("a reopened draft is the message flagged as a draft, even when a reply came in after it", async () => {
+  const { backend, ui, compose } = setup(fakeMail({ threads: [{ id: "t9", account: ME } as never] }));
+  backend.threads.set("t9", [
+    message({ id: "m1", message_id: "<m1@example.net>" }),
+    message({ id: "d", sender: ME, recipients: "ben@example.net", subject: "Re: Lunch", text: "My reply", draft: true }),
+    message({ id: "m2", message_id: "<m2@example.net>", text: "Also, Thursday?" }),
+  ]);
+  await compose.openDraft("t9", () => {});
+  expect(ui.shown[0].fields.body).toContain("My reply");
+  expect(compose.state?.context?.in_reply_to).toBe("<m1@example.net>");
+});
+
+test("Reply answers the newest sent or received email, not the user's own draft", async () => {
+  const mail = fakeMail({
+    selected: "t1",
+    threads: [{ id: "t1", account: ME } as never],
+    messages: [message(), message({ id: "d", sender: ME, recipients: "zed@example.net", draft: true })],
+  });
+  const { ui, compose } = setup(mail);
+  await compose.reply("reply");
+  expect(ui.shown[0].fields.to).toBe("Ben Ito <ben@example.net>");
+});
+
+test("editing a scheduled email leaves it scheduled when the open draft can't be closed", async () => {
+  const row = { id: 7, account: ME, draft_id: "d7", send_at: Date.now() + 86_400_000, sending: false, error: null, draft: {}, ui: { fields: {}, opts: {} } };
+  const { backend, ui, compose } = setup(fakeMail({ scheduledRows: new Map([["s7", row as unknown as Scheduled]]) }));
+  await compose.write();
+  backend.failing.add("save_draft");
+  ui.type({ to: "ben@example.net", body: "Unsaved" });
+  compose.touch();
+  await compose.editScheduled("s7");
+  expect(backend.of("take_scheduled")).toHaveLength(0);
+  expect(ui.shown.at(-1)?.fields.body).toBe("Unsaved");
+});
+
+test("⌘Z takes back a send in its Undo countdown, until it's due", async () => {
+  settings.composer.undoSendSeconds = 5;
+  const { backend, ui, compose } = setup();
+  await compose.write();
+  ui.type({ to: "ben@example.net", subject: "Oops", body: "Wrong person" });
+  await compose.send();
+  expect(compose.undoSend()).toBe(true);
+  await flush();
+  expect(backend.scheduled.size).toBe(0);
+  expect(ui.isOpen()).toBe(true);
+  expect(compose.undoSend()).toBe(false);
+});
+
+test("closing the composer mid-send doesn't save a second copy of the draft", async () => {
+  const { backend, ui, compose } = setup();
+  await compose.write();
+  ui.type({ to: "ben@example.net", subject: "Hi", body: "Sending now" });
+  compose.touch();
+  backend.delays.set("send", 20);
+  const sending = compose.send();
+  await flush();
+  await compose.close();
+  await sending;
+  expect(backend.of("save_draft")).toHaveLength(0);
+  expect(backend.of("send")).toHaveLength(1);
+  expect(ui.isOpen()).toBe(false);
+});

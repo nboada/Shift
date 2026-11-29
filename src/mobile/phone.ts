@@ -789,7 +789,7 @@ export function mountPhone(mail: MailCore) {
       const messages = await mail.loadMessages(t.account, t.id);
       mail.selected = t.id;
       mail.messages = messages;
-      await host.reply(kind, messages.at(-1));
+      await host.reply(kind, messages.findLast((m) => !m.draft) ?? messages.at(-1));
     } catch (e) {
       toast(`Couldn't open this email: ${e}`, { kind: "error" });
     } finally {

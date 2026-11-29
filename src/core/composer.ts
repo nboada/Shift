@@ -190,6 +190,8 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   const submitting = new WeakSet<ComposeState>();
   /** Attachment reads and reopened draft details must finish before saving or sending. */
   const pendingInputs = new WeakMap<ComposeState, Promise<void>>();
+  /** The send still in its Undo countdown, so ⌘Z can take it back after another toast replaced its own. */
+  let undoable: { until: number; cancel: () => void } | null = null;
 
   /** Recipients and subject as each composer opened, so a reply's own don't count as written. */
   const openedWith = new WeakMap<ComposeState, Fields>();
@@ -274,6 +276,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   const resume = (s: ComposeState, draft: unknown, f: Fields) =>
     invoke("schedule_send", { account: s.account, draft, draftId: s.draftId, sendAt: s.resumeAt, ui: ui(s, f) });
 
+  /** Resolves to the new composer, or nothing when the email already open stayed open (its draft couldn't be saved). */
   async function open(f: Fields = {}, opts: ComposeOptions = {}) {
     view.opening?.();
     if (state || closing) {
@@ -318,6 +321,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
 
   async function finishClose(discard: boolean) {
     const s = state;
+    // Mid-send: the send closes it, and a save now would recreate the draft being sent.
     if (!s || submitting.has(s)) return;
     if (pendingInputs.has(s)) await pendingInputs.get(s);
     if (state !== s) return;
@@ -433,20 +437,21 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       }
       state = null;
       view.hide();
+      const cancel = () => {
+        clearInterval(tick);
+        sending.close();
+        if (undoable?.cancel === cancel) undoable = null;
+        invoke("reschedule", { account: s.account, id, sendAt: null }).then(
+          () => reopen(),
+          (err) => void view.toast(String(err)),
+        );
+      };
+      undoable = { until: sendAt, cancel };
       const remaining = () => Math.ceil((sendAt - Date.now()) / 1000);
       if (remaining() <= 0) return;
       const sending = view.toast(`Sending in ${remaining()}s…`, {
         expiresAt: sendAt,
-        action: {
-          label: "Undo",
-          run: () => {
-            clearInterval(tick);
-            invoke("reschedule", { account: s.account, id, sendAt: null }).then(
-              () => reopen(),
-              (err) => void view.toast(String(err)),
-            );
-          },
-        },
+        action: { label: "Undo", run: cancel },
       });
 
       // open: another toast may have replaced this one mid-countdown.
@@ -582,7 +587,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   }
 
   /** Replies to or forwards `last`: the newest message, or the one whose own buttons were clicked. */
-  function reply(kind: ReplyKind, last = mail.messages.at(-1)) {
+  function reply(kind: ReplyKind, last = mail.messages.findLast((m) => !m.draft) ?? mail.messages.at(-1)) {
     if (!last || !mail.selected) return;
     const thread = mail.threads.find((t) => t.id === mail.selected);
     const account = thread?.account ?? mail.defaultAccount();
@@ -679,6 +684,9 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   async function editScheduled(id: string) {
     const r = mail.scheduledRows.get(id);
     if (!r) return;
+    // Close what's open first: once taken off the schedule, it must open, not wait behind a draft that can't save.
+    if (state) await close();
+    if (state) return;
     // One step in the backend, so it can't be sent between reading it and taking it off the schedule.
     let attachments: OutFile[] | null;
     try {
@@ -703,7 +711,11 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     const r = mail.scheduledRows.get(id);
     if (!r) return;
     if (action === "edit") return editScheduled(id);
-    if (action === "sendNow") return invoke("reschedule", { account: r.account, id: r.id, sendAt: Date.now() });
+    if (action === "sendNow")
+      return invoke("reschedule", { account: r.account, id: r.id, sendAt: Date.now() }).then(
+        () => void view.toast("Sending now…"),
+        (err) => void view.toast(String(err), { kind: "error" }),
+      );
     if (action === "cancel" || action === "trash") {
       return invoke("reschedule", { account: r.account, id: r.id, sendAt: null }).then(
         () => void view.toast("Send cancelled. The email is in Drafts."),
@@ -747,10 +759,20 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   const aiRewrite = (text: string, instruction: string) =>
     invoke<string>("ai_rewrite", { text, instruction, rules: settings.ai.writingRules });
 
+  /** Takes back a send still in its Undo countdown; false when there's none. */
+  function undoSend() {
+    const u = undoable;
+    undoable = null;
+    if (!u || Date.now() >= u.until) return false;
+    u.cancel();
+    return true;
+  }
+
   return {
     get state() {
       return state;
     },
+    undoSend,
     open,
     close,
     write,
