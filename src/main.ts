@@ -721,7 +721,7 @@ function act(action: string, id = mail.selected) {
       confirmMove([], 1);
       return mail.undoable(t, [], ["INBOX"]);
     case "trash":
-      if (mail.mailbox === "TRASH") return void deleteForever([t]);
+      if (mail.mailbox === "TRASH" && !mail.search) return void deleteForever([t]);
       if (mail.mailbox === "DRAFT") return void discardDrafts([t]);
       if (settings.general.confirmDelete) {
         ask({
@@ -870,9 +870,9 @@ function actOnPicked(action: string) {
     case "archive":
       return leave([], ["INBOX"]);
     case "spam":
-      return leave(["SPAM"], ["INBOX", "TRASH"]);
+      return mail.mailbox === "SPAM" ? leave(["INBOX"], ["SPAM"]) : leave(["SPAM"], ["INBOX", "TRASH"]);
     case "trash":
-      if (mail.mailbox === "TRASH") return void deleteForever(list);
+      if (mail.mailbox === "TRASH" && !mail.search) return void deleteForever(list);
       if (mail.mailbox === "DRAFT") return void discardDrafts(list);
       if (settings.general.confirmDelete) {
         void ask({ title: `Delete ${n}?`, message: "They will move to Trash.", confirm: "Delete", danger: true }).then(

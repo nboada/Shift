@@ -399,7 +399,10 @@ export function createMailCore(
 
     /** Changes that differ per thread (a move into a label whose id differs by account), undone together. */
     undoableChanges(changes: Change[], trash = false) {
-      undoStack.push(changes);
+      undoStack.push(changes.map(({ t, add, remove }) => {
+        const labels = t.labels.split(" ");
+        return {t, add: add.filter(l => !labels.includes(l)), remove: remove.filter(l => labels.includes(l))};
+      }));
       if (undoStack.length > 50) undoStack.shift();
       return mail.applyChanges(changes, trash);
     },
@@ -409,7 +412,7 @@ export function createMailCore(
       const last = undoStack.pop();
       if (!last) return null;
       // The backend's mail-changed refresh puts the threads back in the list.
-      return mail.applyChanges(last.map((u) => ({ t: u.t, add: u.remove, remove: u.add })));
+      return mail.applyChanges(last.filter(u => u.add.length || u.remove.length).map((u) => ({ t: u.t, add: u.remove, remove: u.add })));
     },
 
     /** Label changes for several threads: one `modify_many` (Gmail's batch call) per account and change. */
@@ -540,6 +543,7 @@ export function relabel({ t, add, remove }: Change) {
 }
 
 function changeLocally(t: Thread, add: string[], remove: string[]) {
+  relabel({t,add,remove});
   if (add.includes("UNREAD")) t.unread = true;
   if (remove.includes("UNREAD")) t.unread = false;
   if (add.includes("STARRED")) t.starred = true;

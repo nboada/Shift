@@ -489,3 +489,11 @@ test("a slow label request from the last scope cannot replace the current counts
   expect(events.filter(e => e.type === "labels")).toHaveLength(1);
   expect(backend.calls.filter(c => c === "labels")).toHaveLength(4);
 });
+
+test("Undo of a move keeps a user label the thread already had", async () => {
+  const {core, backend} = setup([stored(ANA,"t","Demo",1,"INBOX","Label_1")]);
+  await core.loadThreads();
+  await core.undoableAll(core.threads,["Label_1"],["INBOX"]);
+  await core.undo();
+  expect([...backend.mail[0].labels].sort()).toEqual(["INBOX","Label_1"]);
+});

@@ -13,7 +13,6 @@ import {
   SYSTEM,
   labelToggle,
   moveChanges,
-  relabel,
 } from "../core/mail";
 import {
   avatar,
@@ -412,7 +411,7 @@ export function mountPhone(mail: MailCore) {
         const action = dx < 0 ? settings.swipes.left : settings.swipes.right;
         const t = mail.threads.find((x) => x.id === li.dataset.id);
         const go = t && armed;
-        const asks = action === "trash" && (settings.general.confirmDelete || labelsOf(t!).includes("TRASH"));
+        const asks = action === "trash" && (settings.general.confirmDelete || mail.mailbox === "TRASH");
         const away = go && ["archive", "trash", "spam"].includes(action) && !asks;
         const to = away ? Math.sign(dx) * li.clientWidth : 0;
         const anim = body.animate([{ transform: `translateX(${dx}px)` }, { transform: `translateX(${to}px)` }], {
@@ -601,7 +600,6 @@ export function mountPhone(mail: MailCore) {
   /** Label changes that can be undone: the list shows them at once, then the core sends them. */
   function change(changes: Change[], msg: string, trash = false) {
     if (!changes.length) return;
-    changes.forEach(relabel);
     removeAll(changes.filter(leaves).map((c) => c.t));
     void mail.undoableChanges(changes, trash);
     undoToast(msg);
@@ -616,7 +614,7 @@ export function mountPhone(mail: MailCore) {
         change(changesFor(ts, [], ["INBOX"]).filter((c) => c.remove.length), n > 1 ? `Archived${many}` : "Archived");
         return true;
       case "trash": {
-        if (ts.every((t) => labelsOf(t).includes("TRASH"))) {
+        if (mail.mailbox === "TRASH" && !mail.search) {
           const yes = await confirmSheet({
             title: n > 1 ? `Delete${many} forever?` : "Delete forever?",
             message: `${n > 1 ? "They're" : "It's"} deleted ${inMail()} too. This can't be undone.`,
@@ -742,8 +740,7 @@ export function mountPhone(mail: MailCore) {
       ],
       pick: (name) => {
         const { changes } = labelToggle(ts, labelIn(name));
-        changes.forEach(relabel);
-        void mail.applyChanges(changes);
+            void mail.applyChanges(changes);
         changed = true;
         renderList();
         syncConvoTools();
