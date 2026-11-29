@@ -414,7 +414,7 @@ const render: Record<string, () => string> = {
         row(
           "Auto-label new mail",
           toggle("ai.autoLabel"),
-          "Adds one of your labels to new Inbox mail when one clearly fits. Emails that already have a label are left as they are, and you can undo each one.",
+          "Adds one of your labels to new Inbox mail when one clearly fits. Emails that already have one of your labels are left as they are.",
         ) +
           (settings.ai.autoLabel
             ? `<div id="ai-label-rules" class="ai-label-rules"><p class="group-note">Loading your labels…</p></div>`
@@ -1400,7 +1400,7 @@ export function initSettings(c: Ctx) {
             done(
               "circle-check",
               `Labelled ${n} ${n === 1 ? "email" : "emails"}`,
-              `Each shows "Labelled by AI" with Undo`,
+              "Remove a label from an email's Label menu if it doesn't fit",
             );
           else done("info-circle", "Nothing to label", "No unlabelled email fits a label");
         } catch (err) {
