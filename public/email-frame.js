@@ -160,6 +160,8 @@
   // Keys pressed after clicking into the email land here; the app's shortcuts get a copy.
   doc.addEventListener("keydown", (e) => {
     const { key, code, metaKey, ctrlKey, altKey, shiftKey } = e;
+    // Select all and copy act on the email's text, not on the app's list.
+    if ((metaKey || ctrlKey) && /^[ac]$/i.test(key)) return;
     post({ type: "key", key, code, metaKey, ctrlKey, altKey, shiftKey });
   });
 

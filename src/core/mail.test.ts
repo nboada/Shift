@@ -511,3 +511,22 @@ test("the reader reuses recent bodies and releases older conversations", async (
   await core.loadMessages(ANA, "1");
   expect(backend.calls.filter((cmd) => cmd === "thread")).toHaveLength(10);
 });
+
+test("undo doesn't take off a label the thread already had", async () => {
+  const { core, backend } = setup();
+  await core.loadThreads();
+  const t = core.threads.find((x) => x.id === "t1")!;
+  await core.undoable(t, ["INBOX", "STARRED"], []);
+  await core.undo();
+  expect(backend.mail.find((s) => s.id === "t1")!.labels.has("INBOX")).toBe(true);
+});
+
+test("undo puts a row back in search results, which a refresh doesn't reload", async () => {
+  const { core } = setup();
+  core.showResults("invoice", [(await core.loadThreads(), core.threads.find((x) => x.id === "t2")!)]);
+  const [t] = core.threads;
+  core.threads = [];
+  await core.undoable(t, [], ["INBOX"]);
+  await core.undo();
+  expect(ids(core.threads)).toEqual(["t2"]);
+});

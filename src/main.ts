@@ -645,6 +645,15 @@ function clearReader() {
 }
 
 function undo() {
+  if (compose.undoSend()) return;
+  // The open "Archived 3 emails" toast covers all three moves, as its Undo button does.
+  if (lastMove?.toast.open && lastMove.actions > 1) {
+    const { actions } = lastMove;
+    lastMove.toast.close();
+    lastMove = null;
+    for (let i = 0; i < actions; i++) mail.undo();
+    return void toast("Undone", { kind: "success" });
+  }
   const undone = mail.undo();
   if (!undone) return toast("Nothing to undo");
   toast("Undone", { kind: "success" });
@@ -752,6 +761,8 @@ function act(action: string, id = mail.selected) {
   }
   switch (action) {
     case "archive":
+      // Archiving takes an email out of the Inbox; elsewhere there's nothing to take it out of.
+      if (!t.labels.split(" ").includes("INBOX")) return void toast("Only emails in the Inbox can be archived");
       removeAndAdvance(t.id);
       confirmMove([], 1);
       return mail.undoable(t, [], ["INBOX"]);
@@ -814,9 +825,12 @@ function pick(id: string, range: boolean) {
   const anchor = pickAnchor ?? mail.selected;
   const ids = mail.threads.map((t) => t.id);
   const [a, b] = [anchor ? ids.indexOf(anchor) : -1, ids.indexOf(id)];
-  if (range && a >= 0)
-    ids.slice(Math.min(a, b), Math.max(a, b) + 1).forEach((x) => picked.size < PICK_MAX && picked.add(x));
-  else if (!picked.has(id) && picked.size >= PICK_MAX) return toast(`You can select up to ${PICK_MAX} emails at once`);
+  if (range && a >= 0) {
+    const span = ids.slice(Math.min(a, b), Math.max(a, b) + 1);
+    span.forEach((x) => picked.size < PICK_MAX && picked.add(x));
+    if (span.some((x) => !picked.has(x))) toast(`You can select up to ${PICK_MAX} emails at once`);
+  } else if (!picked.has(id) && picked.size >= PICK_MAX)
+    return toast(`You can select up to ${PICK_MAX} emails at once`);
   else {
     if (picked.has(id)) picked.delete(id);
     else picked.add(id);
@@ -893,20 +907,31 @@ function actOnPicked(action: string) {
   const list = mail.threads.filter((t) => picked.has(t.id));
   if (!list.length || mail.mailbox === "SCHEDULED") return;
   const n = `${list.length} ${list.length === 1 ? "email" : "emails"}`;
-  const leave = (add: string[], remove: string[], trash = false) => {
-    mail.threads = mail.threads.filter((t) => !picked.has(t.id));
+  const leave = (add: string[], remove: string[], trash = false, moved = list) => {
+    const gone = new Set(moved.map((t) => t.id));
+    // Like one email: what was below the selection (or above, or nothing) opens next.
+    const first = mail.threads.findIndex((t) => gone.has(t.id));
+    const rest = mail.threads.filter((t) => !gone.has(t.id));
+    const after = settings.general.afterRemove;
+    const next = after === "list" ? undefined : after === "previous" ? rest[first - 1] : rest[first];
+    mail.threads = rest;
     picked.clear();
     delete app.dataset.picked;
     clearReader();
-    setView("list");
+    if (next) openThread(next.id);
+    else setView("list");
     renderThreads();
-    confirmMove(add, list.length);
-    void mail.undoableAll(list, add, remove, trash);
+    confirmMove(add, moved.length);
+    void mail.undoableAll(moved, add, remove, trash);
   };
   switch (action) {
-    case "archive":
-      return leave([], ["INBOX"]);
+    case "archive": {
+      const inInbox = list.filter((t) => t.labels.split(" ").includes("INBOX"));
+      if (!inInbox.length) return void toast("Only emails in the Inbox can be archived");
+      return leave([], ["INBOX"], false, inInbox);
+    }
     case "spam":
+      // Inside Spam, Spam means Not spam, as it does for one email.
       return mail.mailbox === "SPAM" ? leave(["INBOX"], ["SPAM"]) : leave(["SPAM"], ["INBOX", "TRASH"]);
     case "trash":
       if (mail.mailbox === "TRASH" && !mail.search) return void deleteForever(list);

@@ -436,6 +436,10 @@ export function createMailCore(
     undo() {
       const last = undoStack.pop();
       if (!last) return null;
+      // The rows come back at once, and in search results too, which a refresh doesn't reload.
+      const shown = new Set(mail.threads.map((t) => `${t.account} ${t.id}`));
+      const missing = last.map((u) => u.t).filter((t) => !shown.has(`${t.account} ${t.id}`));
+      if (missing.length) mail.threads = mail.sortForInbox([...mail.threads, ...missing].sort((a, b) => b.date - a.date));
       // The backend's mail-changed refresh puts the threads back in the list.
       return mail.applyChanges(
         last.filter((u) => u.add.length || u.remove.length).map((u) => ({ t: u.t, add: u.remove, remove: u.add })),
@@ -492,6 +496,7 @@ export function createMailCore(
     },
 
     openMailbox(id: string | null) {
+      // Answers still on their way for the last list or search mustn't land in this one.
       loadSeq++;
       mail.mailbox = id;
       mail.keptUnread.clear();
