@@ -381,6 +381,16 @@ test("delete forever goes to each account once and reports failures", async () =
   expect(events).toContainEqual({ type: "error", message: "offline" });
 });
 
+test("rows being deleted for good stay off the list while the server works", async () => {
+  const { core, backend } = setup();
+  await core.loadThreads();
+  backend.delays.set("delete_forever undefined", 30);
+  const deleting = core.deleteForever(core.threads.filter((t) => t.id === "w1"));
+  await core.loadThreads();
+  expect(ids(core.threads)).not.toContain("w1");
+  await deleting;
+});
+
 // Label ids per account, as Gmail numbers them: the same name has a different id in each account.
 const RECEIPTS: Record<string, string> = { [ANA]: "Label_1", [WORK]: "Label_9" };
 

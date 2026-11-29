@@ -117,6 +117,9 @@ export function createMailCore(
   let loadSeq = 0;
   let labelSeq = 0;
   let refreshQueued = false;
+  // Being deleted for good: the server goes first, so a refresh meanwhile would put these rows back for a moment.
+  const deleting = new Set<string>();
+  const emptying = new Set<string>();
   const loadingMore = new Set<string>();
   const listLimits = new Map<string, number>();
   const pageKey = () =>
@@ -255,7 +258,10 @@ export function createMailCore(
         limit: listLimits.get(pageKey()) ?? pageSize,
       });
       if (seq !== loadSeq) return;
-      mail.threads = mail.sortForInbox(list);
+      const shown = emptying.has(mail.mailbox ?? "")
+        ? []
+        : list.filter((t) => !deleting.has(`${t.account} ${t.id}`));
+      mail.threads = mail.sortForInbox(shown);
       emit({ type: "threads" });
       emit({ type: "loaded" });
     },
@@ -476,9 +482,12 @@ export function createMailCore(
         if (ids) ids.push(t.id);
         else byAccount.set(t.account, [t.id]);
       }
+      const keys = list.map((t) => `${t.account} ${t.id}`);
+      keys.forEach((k) => deleting.add(k));
       const results = await Promise.allSettled(
         [...byAccount].map(([account, ids]) => invoke("delete_forever", { account, ids })),
       );
+      keys.forEach((k) => deleting.delete(k));
       const failures = results.filter((result) => result.status === "rejected");
       if (!failures.length) return true;
       mail.refresh();
@@ -486,7 +495,19 @@ export function createMailCore(
       return false;
     },
 
-    emptyMailbox: (id: string) => invoke("empty_mailbox", { label: id, accounts: mail.scope }),
+    async emptyMailbox(id: string) {
+      emptying.add(id);
+      if (mail.mailbox === id && !mail.search) {
+        mail.threads = [];
+        emit({ type: "threads" });
+      }
+      try {
+        await invoke("empty_mailbox", { label: id, accounts: mail.scope });
+      } finally {
+        emptying.delete(id);
+        mail.refresh();
+      }
+    },
 
     /** Shows some accounts (null: all of them); keeps the current mailbox when it exists there. */
     setScope(list: string[] | null) {
