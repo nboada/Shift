@@ -2412,6 +2412,12 @@ async function addAccount() {
   }
 }
 
+listen("accounts-changed", async () => {
+  const left = (await mail.loadStatus()).accounts;
+  if (!left.length) return location.reload();
+  start(left);
+});
+
 /** Email and password sign-in for an account that isn't Gmail. */
 async function addOtherAccount() {
   if (await addImapAccount()) start((await mail.loadStatus()).accounts);
@@ -2528,6 +2534,7 @@ function paletteCommands(): Command[] {
     ...switchTo,
     { label: "Add a Google account", icon: "user-plus", group: "Accounts", run: () => addAccount() },
     { label: "Add another email account", icon: "user-plus", group: "Accounts", run: () => void addOtherAccount() },
+    { label: "Sync with iCloud", icon: "cloud", group: "Settings", run: () => openSettings("general") },
     ...sections.map(
       ([id, name, icon]): Command => ({
         label: `Settings: ${name}`,
