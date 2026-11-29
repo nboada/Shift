@@ -142,7 +142,7 @@ const NOT_CODE_SUBJECTS: &[&str] = &[
 ];
 
 pub fn fresh(date_ms: i64, now_ms: i64) -> bool {
-    now_ms - date_ms < FRESH_MS
+    (0..FRESH_MS).contains(&now_ms.saturating_sub(date_ms))
 }
 
 /// The code in a message: its plain-text body, else its HTML as text, else Gmail's snippet (a metadata-only fetch).
@@ -613,6 +613,8 @@ mod tests {
 
     #[test]
     fn freshness_ends_after_an_hour() {
+        assert!(!fresh(1_001, 1_000));
+        assert!(!fresh(i64::MIN, i64::MAX));
         assert!(fresh(1_000, 1_000 + FRESH_MS - 1));
         assert!(!fresh(1_000, 1_000 + FRESH_MS));
     }
