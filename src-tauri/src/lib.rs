@@ -173,6 +173,20 @@ fn db_path(dir: &Path, email: &str) -> PathBuf {
     dir.join("accounts").join(format!("~{key}.sqlite3"))
 }
 
+fn storage_dir(dir: PathBuf, demo: bool) -> anyhow::Result<PathBuf> {
+    let dir = if demo {
+        dir.with_added_extension("demo")
+    } else {
+        let old = dir.with_file_name("com.nicboada.mail");
+        if !dir.exists() && old.is_dir() {
+            std::fs::rename(old, &dir)?;
+        }
+        dir
+    };
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 /// Opens every account database in accounts/, oldest first. Files without an account email are skipped. One that
 /// can't be opened is renamed `.broken` (kept, not deleted) and named in the second list, so the other accounts
 /// still open; signing in again downloads that account's mail afresh.
@@ -1299,7 +1313,7 @@ fn open_at_login(app: AppHandle) -> R<bool> {
 #[tauri::command(async)]
 fn set_open_at_login(app: AppHandle, enabled: bool) -> R<()> {
     // A dev build would register target/debug/app as the login item.
-    if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) || app.state::<State>().demo {
         return Err(anyhow::anyhow!(
             "Open at login works in the installed app, not in a dev build"
         )
@@ -1377,9 +1391,17 @@ fn status(s: tauri::State<State>) -> Status {
     }
 }
 
+fn require_live_account(demo: bool) -> anyhow::Result<()> {
+    if demo {
+        anyhow::bail!("Account setup is unavailable in the demo");
+    }
+    Ok(())
+}
+
 /// Browser sign-in for a new (or re-authorised) Google account; returns its address.
 #[tauri::command]
 async fn add_account(app: AppHandle, s: tauri::State<'_, State>) -> R<String> {
+    require_live_account(s.demo)?;
     #[cfg(not(target_os = "ios"))]
     let (token, refresh) = auth::sign_in(&s.http, |url| {
         Ok(tauri_plugin_opener::open_url(url, None::<&str>)?)
@@ -1430,7 +1452,8 @@ async fn add_account(app: AppHandle, s: tauri::State<'_, State>) -> R<String> {
 
 /// Server settings to prefill the IMAP sign-in form with.
 #[tauri::command]
-async fn guess_imap(email: String) -> R<imap::Config> {
+async fn guess_imap(s: tauri::State<'_, State>, email: String) -> R<imap::Config> {
+    require_live_account(s.demo)?;
     Ok(imap::guess(email.trim()).await?)
 }
 
@@ -1443,6 +1466,7 @@ async fn add_imap_account(
     password: String,
     config: imap::Config,
 ) -> R<String> {
+    require_live_account(s.demo)?;
     let email = email.trim().to_lowercase();
     imap::check(&config, &password).await?;
     let path = match s.account(&email) {
@@ -1481,7 +1505,9 @@ async fn sign_out(s: tauri::State<'_, State>, account: String) -> R<()> {
     if !s.demo && a.imap.is_none() {
         auth::revoke(&s.http, &a.email).await;
     }
-    auth::forget(&a.email);
+    if !s.demo {
+        auth::forget(&a.email);
+    }
     db::wipe(&a.db())?;
     if !s.demo {
         let path = a.cache_path()?;
@@ -1938,7 +1964,7 @@ async fn delete_label(
 #[tauri::command]
 async fn thread(s: tauri::State<'_, State>, account: String, id: String) -> R<Vec<db::MessageRow>> {
     let a = s.account(&account)?;
-    if db::is_full(&a.db(), &id) {
+    if s.demo || db::is_full(&a.db(), &id) {
         return Ok(db::messages(&a.db(), &id)?);
     }
     let token = a.access_token(&s.http).await?;
@@ -3113,17 +3139,19 @@ fn set_settings(s: tauri::State<State>, value: serde_json::Value) -> R<()> {
 }
 
 #[tauri::command(async)]
-fn set_ai_key(provider: String, key: String) -> R<()> {
+fn set_ai_key(s: tauri::State<State>, provider: String, key: String) -> R<()> {
+    demo_has_no_ai(&s)?;
     Ok(settings::set_ai_key(&provider, &key)?)
 }
 
 #[tauri::command(async)]
-fn has_ai_key(provider: String) -> bool {
-    settings::has_ai_key(&provider)
+fn has_ai_key(s: tauri::State<State>, provider: String) -> bool {
+    !s.demo && settings::has_ai_key(&provider)
 }
 
 #[tauri::command(async)]
-fn delete_ai_key(provider: String) -> R<()> {
+fn delete_ai_key(s: tauri::State<State>, provider: String) -> R<()> {
+    demo_has_no_ai(&s)?;
     Ok(settings::delete_ai_key(&provider)?)
 }
 
@@ -3166,14 +3194,8 @@ pub fn run() {
             {
                 window.show()?;
             }
-            let dir = app.path().app_data_dir()?;
-            // The app's identifier was com.nicboada.mail before it became au.com.talkk.shift: carry the mail cache
-            // and settings over once. Keychain logins aren't moved; they belonged to the previous OAuth client.
-            let old = dir.with_file_name("com.nicboada.mail");
-            if !dir.exists() && old.is_dir() {
-                std::fs::rename(&old, &dir)?;
-            }
-            std::fs::create_dir_all(&dir)?;
+            let demo = cfg!(feature = "demo") || std::env::var_os("SHIFT_DEMO").is_some();
+            let dir = storage_dir(app.path().app_data_dir()?, demo)?;
             // The account databases (cached mail) live under here, so only this user may open it.
             #[cfg(unix)]
             {
@@ -3186,7 +3208,7 @@ pub fn run() {
             allow_test_banner();
             // Rewrites a login item saved by 0.2.0 and earlier, which had no bundle id and showed as the developer's name.
             #[cfg(desktop)]
-            if !cfg!(debug_assertions)
+            if !demo && !cfg!(debug_assertions)
                 && let Ok(item) = login_item(app.handle())
                 && item.is_enabled().unwrap_or(false)
                 && !std::fs::read_to_string(format!(
@@ -3198,7 +3220,6 @@ pub fn run() {
             {
                 let _ = item.enable();
             }
-            let demo = cfg!(feature = "demo") || std::env::var_os("SHIFT_DEMO").is_some();
             let (accounts, broken) = if demo {
                 // Two in-memory demo accounts, fresh every launch.
                 let mut you = db::open(Path::new(":memory:"))?;
@@ -3216,18 +3237,6 @@ pub fn run() {
                     eprintln!("Couldn't move the old single-account database: {e:#}");
                 }
                 load_accounts(&dir)?
-            };
-            // The demo keeps its own settings, starting from a copy of the real ones: both write the whole file on
-            // every change, so sharing it let a demo left open undo settings changed in the real app.
-            let dir = if demo {
-                let own = dir.join("demo");
-                std::fs::create_dir_all(&own)?;
-                if !settings::path(&own).exists() {
-                    let _ = std::fs::copy(settings::path(&dir), settings::path(&own));
-                }
-                own
-            } else {
-                dir
             };
             app.manage(State {
                 demo,
@@ -3618,6 +3627,28 @@ mod tests {
             );
         });
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_demo_starts_separately_from_legacy_mail_and_saved_preferences() {
+        let root = std::env::temp_dir().join(format!("shift-demo-{}", std::process::id()));
+        let old = root.join("com.nicboada.mail");
+        std::fs::create_dir_all(&old).unwrap();
+        settings::save(
+            &old,
+            &serde_json::json!({"composer":{"signature":"Fixture"}}),
+        )
+        .unwrap();
+        let app = root.join("au.com.talkk.shift");
+        let demo = storage_dir(app.clone(), true).unwrap();
+        assert!(!app.exists());
+        assert_eq!(settings::load(&demo), serde_json::json!({}));
+        assert!(require_live_account(true).is_err());
+        assert_eq!(
+            settings::load(&storage_dir(app, false).unwrap())["composer"]["signature"],
+            "Fixture"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
