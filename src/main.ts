@@ -785,7 +785,9 @@ function act(action: string, id = mail.selected) {
     case "forward":
       return reply("forward");
     case "aiReply":
-      return reply(settings.composer.defaultReply === "all" ? "all" : "reply")?.then(aiDraftReply);
+      return reply(settings.composer.defaultReply === "all" ? "all" : "reply")?.then((opened) => {
+        if (opened && compose.state === opened) return aiDraftReply();
+      });
     case "move":
       return openMenu("move", t);
     case "label":

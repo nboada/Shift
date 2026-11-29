@@ -1,3 +1,4 @@
+import { renderQuote } from "./email-view";
 import { iconClass } from "./icons";
 import { DEVICE, IS_IOS } from "./platform";
 import { invoke } from "@tauri-apps/api/core";
@@ -996,10 +997,7 @@ const previewSignature = () =>
 /** Live preview of an HTML signature. Sandboxed without scripts, so pasted markup can't run code. */
 export function renderSignaturePreview(frame: HTMLIFrameElement | null, html: string) {
   if (!frame) return;
-  frame.onload = () => (frame.style.height = `${frame.contentDocument?.documentElement.scrollHeight ?? 60}px`);
-  frame.srcdoc = `<style>body{margin:0;padding:10px 12px;font:14px/1.5 -apple-system,system-ui,sans-serif;color:#1d1d1f}</style>${
-    html || '<span style="color:#999">Nothing yet</span>'
-  }`;
+  renderQuote(frame, html || "<p>Nothing yet</p>");
 }
 
 /** Whether "Different model per task" is open, so re-rendering the section keeps it as the user left it. */
