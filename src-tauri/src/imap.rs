@@ -61,16 +61,34 @@ async fn tls_stream(host: &str, port: u16) -> Result<TlsStream<TcpStream>> {
 }
 
 pub async fn connect(cfg: &Config, password: &str) -> Result<Session> {
-    let mut client = async_imap::Client::new(tls_stream(&cfg.imap_host, cfg.imap_port).await?);
-    client
-        .read_response()
-        .await?
-        .context("The mail server closed the connection")?;
-    client
-        .login(&cfg.user, password)
+    let stream = tls_stream(&cfg.imap_host, cfg.imap_port).await?;
+    login(stream, &cfg.user, password, TIMEOUT)
         .await
-        .map_err(|(e, _)| anyhow::Error::new(e))
-        .with_context(|| format!("{} refused the email address or password", cfg.imap_host))
+        .with_context(|| format!("Couldn't sign in to {}", cfg.imap_host))
+}
+
+async fn login<T>(
+    stream: T,
+    user: &str,
+    password: &str,
+    timeout: Duration,
+) -> Result<async_imap::Session<T>>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let mut client = async_imap::Client::new(stream);
+    tokio::time::timeout(timeout, async move {
+        client
+            .read_response()
+            .await?
+            .context("The mail server closed the connection")?;
+        client
+            .login(user, password)
+            .await
+            .map_err(|(e, _)| anyhow::Error::new(e))
+    })
+    .await
+    .context("The mail server did not answer during sign-in")?
 }
 
 /// Sends one message over SMTP to `to` (every recipient, Bcc included).
@@ -846,9 +864,7 @@ pub fn is_transient(e: &anyhow::Error) -> bool {
             c.downcast_ref::<Error>(),
             Some(Error::No(_) | Error::Bad(_) | Error::Validate(_))
         )
-    }) && !e
-        .to_string()
-        .contains("refused the email address or password")
+    })
 }
 
 /// One copy of a message on the server.
@@ -1253,6 +1269,22 @@ mod tests {
 
     const FIRST: &[u8] = b"From: \"Ann, Smith\" <ann@example.com>\r\nTo: me@example.com\r\nSubject: =?utf-8?q?Caf=C3=A9?=\r\nMessage-ID: <1@example.com>\r\nDate: Sat, 20 Nov 2021 14:22:01 -0800\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nCaf=E9 tomorrow?\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>Caf&eacute; tomorrow?</p>\r\n--b--\r\n";
     const REPLY: &[u8] = b"From: me@example.com\r\nTo: Ann <ann@example.com>\r\nSubject: Re: Cafe\r\nMessage-ID: <2@example.com>\r\nIn-Reply-To: <1@example.com>\r\nReferences: <1@example.com>\r\nDate: Sat, 20 Nov 2021 15:00:00 -0800\r\n\r\nYes!\r\n";
+
+    #[tokio::test]
+    async fn silent_or_disconnected_imap_login_keeps_offline_work_pending() {
+        let (client, _silent_server) = tokio::io::duplex(64);
+        let result = login(client, "fixture", "", Duration::from_millis(20)).await;
+        let error = result.expect_err("silent sign-in must time out");
+        assert!(is_transient(&error));
+        assert!(error.to_string().contains("did not answer"));
+
+        use async_imap::error::Error;
+        let lost = anyhow::Error::new(Error::ConnectionLost).context("Couldn't sign in");
+        let refused =
+            anyhow::Error::new(Error::No("Login refused".into())).context("Couldn't sign in");
+        assert!(is_transient(&lost));
+        assert!(!is_transient(&refused));
+    }
 
     #[test]
     fn a_raw_message_reads_like_a_gmail_one() {
