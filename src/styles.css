@@ -1120,11 +1120,11 @@ button.primary.small { padding: 5px 12px; font-size: 12.5px; }
 .later-cal .air-datepicker-body--day-name { font-size: 11px; font-weight: 600; text-transform: none; }
 .later-cal .air-datepicker-nav { border-bottom: 0; padding: 0 0 6px; }
 .later-cal .air-datepicker-nav--title { font-weight: 600; }
-.later-time { display: flex; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 13px; }
+.later-time { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 13px; }
 .later-time label { color: var(--muted); }
-.later-time input { width: 84px; padding: 5px 8px; border: 0; border-radius: 7px; background: var(--search); color: var(--text); font: inherit; font-variant-numeric: tabular-nums; }
-.later-chips { display: flex; gap: 4px; margin-left: auto; }
-.later-chips button { padding: 4px 7px; border-radius: 6px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.later-time input { width: auto; min-width: 84px; padding: 5px 8px; border: 0; border-radius: 7px; background: var(--search); color: var(--text); font: inherit; font-variant-numeric: tabular-nums; }
+.later-chips { display: flex; gap: 2px; margin-left: auto; }
+.later-chips button { white-space: nowrap; padding: 4px 6px; border-radius: 6px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .later-chips button:hover { background: var(--hover); color: var(--text); }
 .later-chips button.on { background: color-mix(in srgb, var(--accent), transparent 86%); color: var(--accent); font-weight: 600; }
 .later-note { margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.4; }

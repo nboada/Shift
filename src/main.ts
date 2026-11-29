@@ -1728,6 +1728,13 @@ function openLater(at: Date) {
 }
 const closeLater = () => (laterPanel.hidden = true);
 laterTime.addEventListener("input", updateLater);
+// In the Mac's own clock (9 am or 9:00), like the time field beside them; short, so they fit next to it.
+const chipTime = new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
+laterPanel.querySelectorAll<HTMLElement>("[data-time]").forEach((b) => {
+  const [h, m] = b.dataset.time!.split(":").map(Number);
+  const text = chipTime.format(new Date(2000, 0, 1, h, m));
+  b.textContent = chipTime.resolvedOptions().hour12 ? text.replace(":00", "") : text;
+});
 laterPanel.querySelectorAll<HTMLElement>("[data-time]").forEach((b) =>
   b.addEventListener("click", () => {
     laterTime.value = b.dataset.time!;
@@ -1764,7 +1771,8 @@ $("#send-later").addEventListener("click", async () => {
       ...times.map((t) => ({ text: `${t.label}  ·  ${formatWhen(t.at)}`, action: () => scheduleSend(t.at) })),
       { item: "Separator" as const },
       {
-        text: "Pick Date & Time…",
+        // Native menus read a single & as a mnemonic marker and drop it.
+        text: "Pick Date && Time…",
         action: () => openLater(times.find((t) => t.id === "tomorrow")!.at),
       },
       { item: "Separator" as const },
