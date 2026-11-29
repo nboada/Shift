@@ -671,9 +671,13 @@ fn status_of(s: &State) -> CloudStatus {
     }
 }
 
+/// Refused in the demo, which is how the settings window knows to hide the iCloud group there.
 #[tauri::command]
-pub fn cloud_status(s: tauri::State<State>) -> CloudStatus {
-    status_of(&s)
+pub fn cloud_status(s: tauri::State<State>) -> crate::R<CloudStatus> {
+    if s.demo {
+        return Err(anyhow::anyhow!("Sync with iCloud is unavailable in the demo").into());
+    }
+    Ok(status_of(&s))
 }
 
 #[tauri::command]
