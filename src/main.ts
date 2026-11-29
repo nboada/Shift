@@ -25,7 +25,7 @@ import { arrange } from "./sidebar";
 import { textToHtml } from "./compose";
 import { createEditor, foldReplyQuote } from "./editor";
 import { ask, askChoice, askOpen, askText, askTextAndColor } from "./dialog";
-import { initUpdates, updateOpen } from "./updates";
+import { initUpdates, offerRestart, updateOpen } from "./updates";
 import { addImapAccount } from "./imap-signin";
 import { Recipients } from "./recipients";
 import { rank } from "./palette-match";
@@ -2985,18 +2985,14 @@ listen("before-quit", async () => {
 });
 initUpdates(saveBeforeQuit);
 // With Settings → General → "Install updates automatically", the release is already in place: only restart.
-listen<string>("update-ready", (e) =>
-  toast(`Shift ${e.payload} is ready`, {
-    ms: 10 * 60_000,
-    action: {
-      label: "Restart",
-      run: () =>
-        void saveBeforeQuit()
-          .then(() => invoke("restart_app"))
-          .catch((e) => toast(String(e), { kind: "error" })),
-    },
-  }),
-);
+listen<string>("update-ready", (e) => {
+  const restart = () =>
+    void saveBeforeQuit()
+      .then(() => invoke("restart_app"))
+      .catch((e) => toast(String(e), { kind: "error" }));
+  offerRestart(e.payload, restart);
+  toast(`Shift ${e.payload} is ready`, { ms: 10 * 60_000, action: { label: "Restart", run: restart } });
+});
 
 loadSettings()
   .then(mail.loadStatus)

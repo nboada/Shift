@@ -53,6 +53,15 @@ function offer(a: Available) {
   button.setAttribute("aria-label", button.dataset.tip);
 }
 
+let restartInto: (() => void) | null = null;
+/** An update installed in the background: the sidebar icon restarts into it, so it isn't lost with its toast. */
+export function offerRestart(version: string, restart: () => void) {
+  restartInto = restart;
+  button.hidden = false;
+  button.dataset.tip = `Restart to finish updating to Shift ${version}`;
+  button.setAttribute("aria-label", button.dataset.tip);
+}
+
 /** The dialog in its first state: what's new, Later and Update. */
 export function openUpdate(a: Available | null = waiting) {
   if (!a) return;
@@ -134,7 +143,7 @@ export function initUpdates(save: () => Promise<void>) {
   void invoke<Available | null>("pending_update")
     .then((a) => a && announce(a))
     .catch(() => {});
-  button.addEventListener("click", () => openUpdate());
+  button.addEventListener("click", () => (restartInto ? restartInto() : openUpdate()));
   later.addEventListener("click", () => dialog.close());
   go.addEventListener("click", () => void install());
   cancel.addEventListener("click", () => {
