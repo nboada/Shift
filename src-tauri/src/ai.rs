@@ -5,6 +5,15 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::Path;
+use std::time::Duration;
+
+pub fn client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
 
 pub struct Config {
     provider: String,
@@ -231,6 +240,9 @@ async fn openai_compatible(
 async fn send(req: reqwest::RequestBuilder) -> Result<Value> {
     let resp = req.send().await.context("Couldn't reach the AI provider")?;
     let status = resp.status();
+    if status.is_redirection() {
+        bail!("The AI server redirected the request. Enter its final address in Settings → AI.");
+    }
     let v: Value = resp.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
         let msg = v["error"]["message"]
@@ -327,6 +339,26 @@ mod tests {
         assert_eq!(with_rules(REWRITE, "  "), REWRITE);
         let p = with_rules(REWRITE, "- No exclamation marks");
         assert!(p.starts_with(REWRITE) && p.ends_with("- No exclamation marks"));
+    }
+
+    #[tokio::test]
+    async fn provider_redirects_return_to_settings() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let (first_line, _) = connection.split();
+            let mut reader = tokio::io::BufReader::new(first_line);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap() > 2 {
+                line.clear();
+            }
+            connection.write_all(b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let result = send(client().unwrap().get(format!("http://{addr}/"))).await;
+        assert!(result.unwrap_err().to_string().contains("final address"));
+        server.await.unwrap();
     }
 
     #[test]

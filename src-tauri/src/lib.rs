@@ -3250,10 +3250,7 @@ pub fn run() {
                     .connect_timeout(Duration::from_secs(10))
                     .read_timeout(Duration::from_secs(60))
                     .build()?,
-                ai_http: reqwest::Client::builder()
-                    .connect_timeout(Duration::from_secs(10))
-                    .read_timeout(Duration::from_secs(300))
-                    .build()?,
+                ai_http: ai::client()?,
             });
             let s = app.state::<State>();
             let onboarded = settings::load(&s.dir)["onboarding"]["done"].as_bool() == Some(true);
