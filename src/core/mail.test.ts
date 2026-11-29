@@ -497,3 +497,14 @@ test("Undo of a move keeps a user label the thread already had", async () => {
   await core.undo();
   expect([...backend.mail[0].labels].sort()).toEqual(["INBOX","Label_1"]);
 });
+
+test("the reader reuses recent bodies and releases older conversations", async () => {
+  const { core, backend } = setup(Array.from({ length: 9 }, (_, i) => stored(ANA, String(i), "Mail", 1)));
+  for (let i = 0; i < 8; i++) await core.loadMessages(ANA, String(i));
+  const first = core.loadMessages(ANA, "0");
+  await core.loadMessages(ANA, "8");
+  expect(core.loadMessages(ANA, "0")).toBe(first);
+  expect(backend.calls.filter((cmd) => cmd === "thread")).toHaveLength(9);
+  await core.loadMessages(ANA, "1");
+  expect(backend.calls.filter((cmd) => cmd === "thread")).toHaveLength(10);
+});

@@ -308,13 +308,22 @@ export function createMailCore(
 
     loadMessages(account: string, id: string) {
       const key = `${account} ${id}`;
-      let p = nearby.get(key);
-      if (!p) {
-        p = invoke<Message[]>("thread", { account, id });
-        nearby.set(key, p);
-        p.catch(() => nearby.delete(key));
+      const cached = nearby.get(key);
+      if (cached) {
+        nearby.delete(key);
+        nearby.set(key, cached);
+        return cached;
       }
-      return p;
+      if (nearby.size >= 8) {
+        const oldest = nearby.keys().next();
+        if (!oldest.done) nearby.delete(oldest.value);
+      }
+      const request = invoke<Message[]>("thread", { account, id });
+      nearby.set(key, request);
+      request.catch(() => {
+        if (nearby.get(key) === request) nearby.delete(key);
+      });
+      return request;
     },
 
     /**
