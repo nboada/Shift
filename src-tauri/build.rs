@@ -65,6 +65,8 @@ fn main() {
             "attachment_data",
             "open_attachment",
             "set_settings",
+            "cloud_status",
+            "set_cloud_sync",
             "set_ai_key",
             "has_ai_key",
             "delete_ai_key",
