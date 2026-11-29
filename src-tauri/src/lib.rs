@@ -301,8 +301,6 @@ async fn fetch(
     let (mut done, mut failed) = (0, Vec::new());
     while let Some((res, id, full)) = stream.next().await {
         let r = match res {
-            // Gmail doesn't have this thread's queued changes yet; its copy would undo them on screen.
-            Ok(_) if db::has_pending(&a.db(), &id) => Ok(()),
             Ok(t) => db::upsert_thread(&mut a.db(), &t, full),
             Err(e) if gmail::is_not_found(&e) => db::delete_thread(&a.db(), &id),
             Err(e) => Err(e),

@@ -49,7 +49,7 @@ CREATE INDEX IF NOT EXISTS imap_uids_id ON imap_uids(id);
 ";
 
 /// Schema version, kept in `PRAGMA user_version`. Bump it and add an `if version < N` step to `open` for each change.
-const VERSION: i64 = 6;
+const VERSION: i64 = 7;
 
 pub fn open(path: &std::path::Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
@@ -108,6 +108,11 @@ pub fn open(path: &std::path::Path) -> Result<Connection> {
             SELECT id,draft_id,send_at,draft,ui,sending,error FROM scheduled;
             DROP TABLE scheduled;
             ALTER TABLE scheduled_v6 RENAME TO scheduled;")?;
+    }
+    if version < 7 {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS pending_ops_thread ON pending_ops(thread_id)",
+        )?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {VERSION}"))?;
     tx.commit()?;
@@ -438,21 +443,24 @@ pub fn upsert_thread(conn: &mut Connection, t: &gmail::Thread, full: bool) -> Re
             )
         });
     let tx = conn.transaction()?;
+    let keep_labels = has_pending(&tx, &t.id);
     // An upsert, not INSERT OR REPLACE: replacing deletes the row first, and the delete cascades into `ai_labels`.
     tx.execute(
         "INSERT INTO threads (id, subject, sender, snippet, date, count, full, live, code) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(id) DO UPDATE SET subject = excluded.subject, sender = excluded.sender, snippet = excluded.snippet,
-           date = excluded.date, count = excluded.count, full = excluded.full, live = excluded.live, code = excluded.code",
-        params![t.id, first.header("Subject"), sender, last.snippet, last.date_ms(), t.messages.len() as i64, full, live, code],
+           date = excluded.date, count = excluded.count, full = excluded.full, live = CASE WHEN ?10 THEN threads.live ELSE excluded.live END, code = excluded.code",
+        params![t.id, first.header("Subject"), sender, last.snippet, last.date_ms(), t.messages.len() as i64, full, live, code, keep_labels],
     )?;
-    tx.execute("DELETE FROM thread_labels WHERE thread_id = ?1", [&t.id])?;
-    tx.execute("DELETE FROM messages WHERE thread_id = ?1", [&t.id])?;
-    for l in labels {
-        tx.execute(
-            "INSERT OR IGNORE INTO thread_labels (label_id, thread_id) VALUES (?1, ?2)",
-            [l, &t.id],
-        )?;
+    if !keep_labels {
+        tx.execute("DELETE FROM thread_labels WHERE thread_id = ?1", [&t.id])?;
+        for l in labels {
+            tx.execute(
+                "INSERT OR IGNORE INTO thread_labels (label_id, thread_id) VALUES (?1, ?2)",
+                [l, &t.id],
+            )?;
+        }
     }
+    tx.execute("DELETE FROM messages WHERE thread_id = ?1", [&t.id])?;
     for m in &t.messages {
         tx.execute(
             "INSERT INTO messages (id, thread_id, sender, recipients, cc, date, subject, message_id, refs, html, text, reply_to, ics, draft)
@@ -1335,6 +1343,26 @@ mod tests {
         );
         assert!(pending_ops(&c).unwrap().is_empty());
         assert_eq!(threads(&c, Some("INBOX")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn opening_a_body_keeps_local_labels_waiting_for_replay() {
+        let mut c = open(std::path::Path::new(":memory:")).unwrap();
+        let t = thread("t", &["INBOX"], "1");
+        upsert_thread(&mut c, &t, false).unwrap();
+        stage_changes(
+            &mut c,
+            &["t".into()],
+            &["TRASH".into()],
+            &["INBOX".into()],
+            true,
+            false,
+        )
+        .unwrap();
+        upsert_thread(&mut c, &t, true).unwrap();
+        assert!(is_full(&c, "t"));
+        assert_eq!(thread_label_ids(&c, "t").unwrap(), ["TRASH"]);
+        assert!(threads(&c, None).unwrap().is_empty());
     }
 
     #[test]
