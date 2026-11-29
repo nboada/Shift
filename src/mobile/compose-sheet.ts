@@ -13,7 +13,7 @@ import { Recipients } from "../recipients";
 import { formatWhen, quickTimes } from "../schedule";
 import { accountSettings, settings, signatureFor } from "../settings";
 import { toast } from "../toast";
-import { type Item, actionSheet } from "./sheet";
+import { type Item, actionSheet, confirmSheet } from "./sheet";
 
 /** How far the sheet is pulled down before letting go closes it. */
 const CLOSE_AT = 120;
@@ -163,6 +163,7 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
         action: { label: "Open", run: () => void compose.open(f, { ...state, touched: false }) },
       }),
     discarded: (thread) => on.discarded?.(thread),
+    confirm: (title, message, confirm) => confirmSheet({ title, message, confirm }),
     quote: quoted,
     toast,
     where: () => (mail.imapAccounts.has(compose.state?.account ?? "") ? "on your mail server" : "in Gmail"),
