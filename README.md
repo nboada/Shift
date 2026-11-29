@@ -58,7 +58,7 @@ Spark-style single keys and Apple Mail's ⌘ shortcuts both work, and every acti
 | Search | `/`, `⌘F` |
 | Check for mail | `⌘R` |
 | Next / previous email | `J` `K`, `↓` `↑`, `→` `←` |
-| Select all (up to 100) | `⌘A` |
+| Select all (up to 250) | `⌘A` |
 | Select several | `⌘`-click, `⇧`-click |
 | Archive | `E`, `⌃⌘A` |
 | Delete | `⌫`, `Delete`, `#` |
@@ -106,7 +106,7 @@ The clock next to Send schedules the email: Later today, Tomorrow morning, This 
 <details>
 <summary><b>Settings</b></summary>
 
-Open with the gear in the sidebar or `⌘,`. Preferences are saved to `settings.json` in the app data folder; AI provider keys go to the macOS Keychain.
+Open with the gear in the sidebar or `⌘,`. Preferences are saved to `settings.json` in the app data folder; AI provider keys go to the macOS Keychain. Notifications controls how long in-app confirmations stay visible. Composer sets the Undo send delay separately, up to 30 seconds. In General, choose whether moving an open conversation opens the next one or returns to the list. Appearance can show sender initials or opt in to company logo lookups.
 
 </details>
 

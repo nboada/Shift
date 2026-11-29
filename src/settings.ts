@@ -15,7 +15,7 @@ export const DEFAULT_WRITING_RULES = `- Write in a natural, direct and specific 
 
 export const DEFAULTS = {
   /** `autoUpdate`: install new versions in the background (updates.rs) instead of offering them. */
-  general: { syncSeconds: 30, markReadOnOpen: true, confirmDelete: false, autoUpdate: false },
+  general: { syncSeconds: 30, markReadOnOpen: true, openNextAfterMove: true, confirmDelete: false, autoUpdate: false },
   appearance: {
     theme: "system" as "system" | "light" | "dark",
     density: "comfortable" as "comfortable" | "compact",

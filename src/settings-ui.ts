@@ -426,6 +426,13 @@ const render: Record<string, () => string> = {
     group(
       "Reading",
       row("Mark as read when opened", toggle("general.markReadOnOpen")) +
+        (IS_IOS
+          ? ""
+          : row(
+              "Open the next email after moving",
+              toggle("general.openNextAfterMove"),
+              "After archiving or deleting the open email, continue reading. Turn off to return to the list.",
+            )) +
         row("Ask before deleting", toggle("general.confirmDelete")),
     ) +
     // iOS has no login items: the system decides when the app runs.
@@ -1224,6 +1231,7 @@ export function initSettings(c: Ctx) {
       path === "ai.model" ||
       path === "ai.autoLabel" ||
       path === "composer.signatureMode" ||
+      path === "appearance.showAvatars" ||
       path === "appearance.uniformEmailFont" ||
       task
     )

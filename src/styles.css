@@ -156,8 +156,8 @@ body {
 dialog { font-family: inherit; }
 
 button, a[href], [role="button"], summary, .threads li[data-id], .mailboxes a { cursor: pointer; }
-/* No focus rings anywhere (a design choice); hover and selection states still show where you are. */
-:focus, :focus-visible { outline: none; }
+:focus:not(:focus-visible) { outline: none; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 button:disabled { cursor: default; }
 
 button {
