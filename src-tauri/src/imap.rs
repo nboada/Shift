@@ -297,6 +297,19 @@ fn flag_text(f: &Fetch) -> String {
     flags.join(" ")
 }
 
+/// `old` (flag_text's sorted, space-separated form) with each (flag, on) set or cleared.
+fn with_flags(old: &str, changes: &[(&str, bool)]) -> String {
+    let mut set: std::collections::BTreeSet<&str> = old.split_whitespace().collect();
+    for &(flag, on) in changes {
+        if on {
+            set.insert(flag);
+        } else {
+            set.remove(flag);
+        }
+    }
+    set.into_iter().collect::<Vec<_>>().join(" ")
+}
+
 fn hash_id(prefix: &str, key: &str) -> String {
     let digest = Sha256::digest(key.as_bytes());
     let hex: String = digest[..10].iter().map(|b| format!("{b:02x}")).collect();
@@ -614,10 +627,9 @@ fn store(
             }
         }
         let thread = thread_for(c, msgid.as_deref(), &refs, &id)?;
-        let date = m
-            .date()
-            .map(|d| d.to_timestamp() * 1000)
-            .or(internal_date)
+        // When the server got it, like Gmail's internalDate: a sender's Date header can be anything, even years ahead.
+        let date = internal_date
+            .or_else(|| m.date().map(|d| d.to_timestamp() * 1000))
             .unwrap_or_else(crate::now_ms);
         c.execute(
             "INSERT INTO imap_messages (id, thread_id, msgid, refs, date, raw) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -989,19 +1001,20 @@ pub async fn apply(
     trash: bool,
 ) -> Result<()> {
     let copies = copies(&a.db(), thread)?;
-    let mut flags = Vec::new();
+    // (flag, set or cleared)
+    let mut flags: Vec<(&str, bool)> = Vec::new();
     let has = |list: &[String], l: &str| list.iter().any(|x| x == l);
     if has(remove, "UNREAD") {
-        flags.push("+FLAGS.SILENT (\\Seen)");
+        flags.push(("\\Seen", true));
     }
     if has(add, "UNREAD") {
-        flags.push("-FLAGS.SILENT (\\Seen)");
+        flags.push(("\\Seen", false));
     }
     if has(add, "STARRED") {
-        flags.push("+FLAGS.SILENT (\\Flagged)");
+        flags.push(("\\Flagged", true));
     }
     if has(remove, "STARRED") {
-        flags.push("-FLAGS.SILENT (\\Flagged)");
+        flags.push(("\\Flagged", false));
     }
     let label_target = add
         .iter()
@@ -1013,16 +1026,37 @@ pub async fn apply(
     for (folder, list) in by_folder {
         s.select(folder).await?;
         let all: Vec<u32> = list.iter().map(|c| c.uid).collect();
-        for op in &flags {
-            s.uid_store(uid_set(&all), op)
+        for (flag, on) in &flags {
+            let op = format!("{}FLAGS.SILENT ({flag})", if *on { '+' } else { '-' });
+            s.uid_store(uid_set(&all), &op)
                 .await?
                 .try_collect::<Vec<_>>()
                 .await?;
         }
+        // Kept in step here too: the conversation is rebuilt from these rows right after, and the old flags would
+        // show it unread (or unpinned) again until the next sync.
+        if !flags.is_empty() {
+            let c = a.db();
+            for uid in &all {
+                let old: String = c.query_row(
+                    "SELECT flags FROM imap_uids WHERE folder = ?1 AND uid = ?2",
+                    params![folder, uid],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "UPDATE imap_uids SET flags = ?3 WHERE folder = ?1 AND uid = ?2",
+                    params![folder, uid, with_flags(&old, &flags)],
+                )?;
+            }
+        }
         let label = &list[0].label;
         let dest = match destination(label, add, remove, trash) {
             Some("ARCHIVE") => Some(archive_folder(s, a).await?),
-            Some("LABEL") => label_target.filter(|l| *l != label).cloned(),
+            // A label's id is the folder's name when it was first seen; a rename since changed the folder's name.
+            Some("LABEL") => match label_target.filter(|l| *l != label) {
+                Some(l) => Some(folder_for(&a.db(), l)?.unwrap_or_else(|| l.clone())),
+                None => None,
+            },
             Some(l) => folder_for(&a.db(), l)?,
             None => None,
         };
@@ -1361,6 +1395,18 @@ mod tests {
     #[test]
     fn marking_read_moves_nothing() {
         assert_eq!(destination("INBOX", &[], &["UNREAD".into()], false), None);
+    }
+
+    #[test]
+    fn flag_changes_keep_the_stored_form() {
+        assert_eq!(
+            with_flags("\\Answered", &[("\\Seen", true)]),
+            "\\Answered \\Seen"
+        );
+        assert_eq!(
+            with_flags("\\Flagged \\Seen", &[("\\Seen", false)]),
+            "\\Flagged"
+        );
     }
 
     #[test]
