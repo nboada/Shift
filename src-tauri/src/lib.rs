@@ -185,6 +185,34 @@ fn db_path(dir: &Path, email: &str) -> PathBuf {
     dir.join("accounts").join(format!("{safe}~{key}.sqlite3"))
 }
 
+/// Where an account that isn't loaded gets its cache. An older address-named file that didn't open at launch (busy or
+/// unreadable, not damaged) is reused rather than shadowed by a new file, which would load as a second copy next time.
+fn new_account_path(dir: &Path, email: &str) -> anyhow::Result<PathBuf> {
+    use anyhow::Context;
+    let legacy_name: String = email
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "@._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let legacy = dir.join("accounts").join(format!("{legacy_name}.sqlite3"));
+    if !legacy.exists() {
+        return Ok(db_path(dir, email));
+    }
+    let owner = db::open(&legacy)
+        .and_then(|c| db::get_meta(&c, "email"))
+        .with_context(|| format!("Shift couldn't open the mail it already keeps for {email}. Quit Shift and try again"))?;
+    Ok(match owner {
+        Some(owner) if !owner.eq_ignore_ascii_case(email) => db_path(dir, email),
+        _ => legacy,
+    })
+}
+
 fn storage_dir(dir: PathBuf, demo: bool) -> anyhow::Result<PathBuf> {
     let dir = if demo {
         dir.with_added_extension("demo")
@@ -1501,7 +1529,7 @@ async fn add_account(app: AppHandle, s: tauri::State<'_, State>) -> R<String> {
     let account = match s.account(&email) {
         Ok(existing) => existing, // signing in again to an account that's already here just refreshes its login
         Err(_) => {
-            let conn = db::open(&db_path(&s.dir, &email))?;
+            let conn = db::open(&new_account_path(&s.dir, &email)?)?;
             db::set_meta(&conn, "email", &email)?;
             let a = Account::new(email.clone(), conn);
             s.accounts
@@ -1540,7 +1568,7 @@ async fn add_imap_account(
             return Err(anyhow::anyhow!("{email} is already signed in with Google").into());
         }
         Ok(a) => a.cache_path()?,
-        Err(_) => db_path(&s.dir, &email),
+        Err(_) => new_account_path(&s.dir, &email)?,
     };
     auth::store_refresh(&email, &password)?;
     let conn = db::open(&path)?;
@@ -3782,6 +3810,15 @@ mod tests {
             db_path(&dir, "nic_work@example.com")
         );
         drop(existing);
+        // Signing in again while that file is set aside reuses it instead of adding a second copy of the account.
+        assert_eq!(
+            new_account_path(&dir, "nic+work@example.com").unwrap(),
+            legacy
+        );
+        assert_ne!(
+            new_account_path(&dir, "nic_work@example.com").unwrap(),
+            legacy
+        );
         std::fs::remove_file(legacy).unwrap();
 
         let old = db::open(&dir.join("mail.sqlite3")).unwrap();
