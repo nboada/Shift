@@ -462,14 +462,12 @@ pub fn upsert_thread(conn: &mut Connection, t: &gmail::Thread, full: bool) -> Re
            date = excluded.date, count = excluded.count, full = excluded.full, live = CASE WHEN ?10 THEN threads.live ELSE excluded.live END, code = excluded.code",
         params![t.id, first.header("Subject"), sender, last.snippet, last.date_ms(), t.messages.len() as i64, full, live, code, keep_labels],
     )?;
-    if !keep_labels {
-        tx.execute("DELETE FROM thread_labels WHERE thread_id = ?1", [&t.id])?;
-        for l in labels {
-            tx.execute(
-                "INSERT OR IGNORE INTO thread_labels (label_id, thread_id) VALUES (?1, ?2)",
-                [l, &t.id],
-            )?;
-        }
+    tx.execute("DELETE FROM thread_labels WHERE thread_id = ?1", [&t.id])?;
+    for l in labels {
+        tx.execute(
+            "INSERT OR IGNORE INTO thread_labels (label_id, thread_id) VALUES (?1, ?2)",
+            [l, &t.id],
+        )?;
     }
     tx.execute("DELETE FROM messages WHERE thread_id = ?1", [&t.id])?;
     for m in &t.messages {
@@ -862,8 +860,12 @@ pub struct NewMail {
 
 /// Unread Inbox threads whose latest message is newer than `since` (ms), oldest first.
 /// Unread Inbox threads newer than `since`, oldest first: what a new-mail notification announces.
+/// Not past now: the watermark stops at now, so a future-dated email would otherwise be new again on every sync.
 pub fn new_mail(conn: &Connection, since: i64) -> Result<Vec<NewMail>> {
-    inbox_mail(conn, since, true)
+    let now = crate::now_ms();
+    let mut mail = inbox_mail(conn, since, true)?;
+    mail.retain(|m| m.date <= now);
+    Ok(mail)
 }
 
 /// Inbox threads newer than `since`, oldest first; `unread_only` leaves out those already read.
@@ -1641,6 +1643,32 @@ mod tests {
         upsert_thread(&mut c, &thread("archived", &["UNREAD"], "500"), false).unwrap();
         let mail = new_mail(&c, 200).unwrap();
         assert_eq!(mail.iter().map(|m| m.date).collect::<Vec<_>>(), [300]);
+    }
+
+    #[test]
+    fn future_dated_mail_is_not_new_until_its_date() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        let later = (crate::now_ms() + 86_400_000).to_string();
+        upsert_thread(
+            &mut c,
+            &thread("future", &["INBOX", "UNREAD"], &later),
+            false,
+        )
+        .unwrap();
+        assert!(new_mail(&c, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_fetch_keeps_queued_changes_and_takes_gmails_new_labels() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        upsert_thread(&mut c, &thread("t", &["INBOX"], "2"), false).unwrap();
+        add_pending(&c, "t", &["STARRED".into()], &[], false).unwrap();
+        upsert_thread(&mut c, &thread("t", &["INBOX", "UNREAD"], "3"), false).unwrap();
+        let mut labels = thread_label_ids(&c, "t").unwrap();
+        labels.sort();
+        assert_eq!(labels, ["INBOX", "STARRED", "UNREAD"]);
     }
 
     #[test]
