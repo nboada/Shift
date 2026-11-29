@@ -124,7 +124,7 @@ Before public release, see `docs/google-verification.md`.
 
 ### Demo mode
 
-`bun run demo` opens two fake accounts held in memory, reset on every launch, with their own settings file. Nothing talks to Gmail: actions only change the local cache, search is local and Send is a no-op. Use it when working on the UI. Only one of `tauri dev` and `demo` can run at a time (both use port 1420).
+`bun run demo` opens two fake accounts held in memory, reset on every launch, with their own settings file. Nothing talks to Gmail: actions only change the local cache, search is local and Send is a no-op. Use it when working on the UI. Only one of `tauri dev` and `demo` can run at a time (both use port 1420). `bun run test:demo` drives the native fixture inbox with a separate app identity, checks key interactions, measures 1,000-row redraws and closes the app and server.
 
 ### Layout
 

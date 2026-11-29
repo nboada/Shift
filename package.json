@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "demo": "SHIFT_DEMO=1 tauri dev",
+    "test:demo": "bun scripts/test-demo.ts",
     "test": "bun test",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
