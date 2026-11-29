@@ -3,7 +3,6 @@ import base from "../vite.config";
 
 export default defineConfig(async (env) =>
   mergeConfig(await base(env), {
-    server: { host: "0.0.0.0", allowedHosts: ["macmini"] },
     plugins: [
       {
         name: "fixture-mailbox-smoke",
