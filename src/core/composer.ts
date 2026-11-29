@@ -161,9 +161,10 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   let state: ComposeState | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let queue: Promise<unknown> = Promise.resolve();
+  let closing: Promise<void> | null = null;
   /** Composers being sent or scheduled: a second ⌘↩ or tap during the first must not send the email twice. */
   const submitting = new WeakSet<ComposeState>();
-  /** A forward's files still downloading; Send and Send later wait for them so the email doesn't go out without them. */
+  /** Attachment reads and reopened draft details must finish before saving or sending. */
   const pendingInputs = new WeakMap<ComposeState, Promise<void>>();
 
   /** Recipients and subject as each composer opened, so a reply's own don't count as written. */
@@ -251,11 +252,15 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
 
   async function open(f: Fields = {}, opts: ComposeOptions = {}) {
     view.opening?.();
-    if (state) {
+    if (state || closing) {
       await close();
       // Its draft couldn't be saved, so it came back open: keep it rather than replace it.
       if (state) return;
     }
+    return show(f, opts);
+  }
+
+  async function show(f: Fields, opts: ComposeOptions) {
     const inline = !!opts.inline && !!mail.selected && (!opts.context || opts.context.thread_id === mail.selected);
     state = {
       title: opts.title ?? "New Email",
@@ -279,7 +284,12 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   }
 
   /** Closes the composer, keeping the draft (default) or deleting it. */
-  async function close(discard = false) {
+  function close(discard = false) {
+    if (!closing) closing = finishClose(discard).finally(() => { closing = null; });
+    return closing;
+  }
+
+  async function finishClose(discard: boolean) {
     const s = state;
     if (!s || submitting.has(s)) return;
     if (pendingInputs.has(s)) await pendingInputs.get(s);
@@ -306,9 +316,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
           (err) => void view.toast(`Couldn't schedule it again, so it's in Drafts: ${err}`),
         );
       }
-      // Not in Gmail: bring it back rather than lose it, unless another email was opened meanwhile.
-      if (state) return void view.toast(`Couldn't save a draft ${view.where()}; it wasn't kept`, { kind: "error" });
-      await open(f, { ...s, touched: true });
+      await show(f, { ...s, touched: true });
       view.error(`Couldn't save this draft ${view.where()}, so it's still open. Check your connection and close it again.`);
     }
   }

@@ -559,3 +559,15 @@ test("sending immediately after picking a file waits for its contents", async ()
   await Promise.all([picking,sending]);
   expect(backend.of("send")[0].args.draft.attachments[0].name).toBe("map.pdf");
 });
+
+test("opening another composer waits for a close that is saving in the background", async () => {
+  const { backend, ui, compose } = setup();
+  await compose.write();
+  backend.failing.add("save_draft");
+  backend.delays.set("save_draft", 10);
+  ui.type({ to: "ben@example.net", body: "Keep this draft" });
+  compose.touch();
+  await Promise.all([compose.close(), compose.open({ subject: "Second" })]);
+  expect(ui.shown.at(-1)?.fields.body).toBe("Keep this draft");
+  expect(backend.of("save_draft")).toHaveLength(1);
+});
