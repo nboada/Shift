@@ -238,7 +238,7 @@ export function mountEmail(
   frame.classList.add("loading");
   frame.srcdoc =
     `<meta http-equiv="Content-Security-Policy" content="${csp}"><script defer src="${script}"${
-      settings.appearance.uniformEmailFont ? ` data-even="${settings.appearance.emailTextSize}"` : ""
+      settings.appearance.uniformEmailFont ? ` data-even="${esc(String(settings.appearance.emailTextSize))}"` : ""
     }${fit ? ' data-fit="1"' : ""}></script>` +
     EMAIL_CSS +
     clean.html +

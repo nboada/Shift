@@ -104,7 +104,9 @@ export const ACCOUNT_COLORS = ["blue", "red", "orange", "purple", "green", "pink
 export const ACCOUNT_COLOR_ORDER = ["blue", "red", "orange", "purple", "green"];
 
 export function accountSettings(email: string): AccountSettings {
-  return { name: "", title: "", color: "blue", unified: true, ...settings.accounts[email] };
+  const own = settings.accounts[email];
+  const color = own?.color && ACCOUNT_COLORS.includes(own.color) ? own.color : "blue";
+  return { name: "", title: "", unified: true, ...own, color };
 }
 
 /** `list` in the user's order (`accountOrder`); accounts it doesn't mention keep their place after the rest. */

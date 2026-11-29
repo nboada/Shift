@@ -101,7 +101,7 @@ export function inviteCard(i: Invite | null | undefined, msg: number, opts: Opts
   let side = "";
   if (i.method === "CANCEL") side = `<span class="invite-note">Cancelled</span>`;
   else if (i.method === "REPLY") {
-    const a = i.attendees.find((p) => PAST[p.status]);
+    const a = i.attendees.find((p) => Object.hasOwn(PAST, p.status));
     if (a) side = `<span class="invite-note" data-status="${a.status}">${who(a)} ${PAST[a.status]}</span>`;
   } else if (i.organizer.email) {
     side = `<div class="invite-rsvp"><span class="invite-ask" aria-hidden="true">Attending?</span>

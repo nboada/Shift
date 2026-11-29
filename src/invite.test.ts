@@ -83,3 +83,12 @@ test("the invite's .ics file is recognised", () => {
   expect(isCalendarFile({ mime: "application/octet-stream", filename: "Meeting.ICS" })).toBe(true);
   expect(isCalendarFile({ mime: "application/pdf", filename: "a.pdf" })).toBe(false);
 });
+
+test("an unknown response code leaves the invite unanswered", () => {
+  expect(
+    inviteCard(
+      invite({ method: "REPLY", attendees: [{ name: "Ana", email: "a@example.org", status: "constructor" }] }),
+      0,
+    ),
+  ).not.toContain("invite-note");
+});
