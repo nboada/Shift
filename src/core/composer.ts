@@ -437,8 +437,9 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
         action: {
           label: "Undo",
           run: () =>
-            void invoke("reschedule", { account: s.account, id, sendAt: null }).then(() =>
-              open(f, { ...s, touched: true, resumeAt: null }),
+            void invoke("reschedule", { account: s.account, id, sendAt: null }).then(
+              () => open(f, { ...s, touched: true, resumeAt: null }),
+              (err) => void view.toast(String(err), {kind: "error"}),
             ),
         },
       });

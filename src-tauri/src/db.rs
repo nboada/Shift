@@ -265,15 +265,18 @@ pub fn reschedule(conn: &Connection, id: i64, send_at: Option<i64>) -> Result<()
         )?,
         None => conn.execute("DELETE FROM scheduled WHERE id = ?1 AND sending = 0", [id])?,
     };
+    if changed != 0 {
+        return Ok(());
+    }
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM scheduled WHERE id = ?1)",
         [id],
         |r| r.get(0),
     )?;
-    if changed == 0 && exists {
+    if exists {
         anyhow::bail!("It's already being sent");
     }
-    Ok(())
+    anyhow::bail!("This email is no longer scheduled")
 }
 
 /// A label change made locally while Gmail couldn't be reached, waiting to be sent by the next sync.
@@ -1334,7 +1337,10 @@ mod tests {
             scheduled(&c, None).unwrap().is_empty(),
             "cancelled once released"
         );
-        reschedule(&c, id, None).unwrap(); // gone already: nothing to refuse
+        assert!(
+            reschedule(&c, id, None).is_err(),
+            "Undo must not reopen a sent email"
+        );
     }
 
     #[test]
