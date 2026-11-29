@@ -449,3 +449,15 @@ test("a draft that's been sent counts as a change to the open conversation", asy
   await refreshed;
   expect(await core.openChanged()).toBe(true);
 });
+
+test("switching threads clears the previous reply context even when the new thread fails to load", async () => {
+  const {core, backend} = setup();
+  await core.loadThreads();
+  await core.openThread("t2");
+  expect(core.messages).toHaveLength(1);
+  backend.failing.add("thread");
+  const opening = core.openThread("w2");
+  expect(core.messages).toEqual([]);
+  await expect(opening).rejects.toBeDefined();
+  expect(core.messages).toEqual([]);
+});

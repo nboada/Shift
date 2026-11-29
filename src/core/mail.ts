@@ -329,6 +329,7 @@ export function createMailCore(
      * and the thread is marked read. False when another thread was opened meanwhile; throws if loading failed.
      */
     async openThread(id: string, show: (messages: Message[]) => void = () => {}) {
+      if (mail.selected !== id) mail.messages = [];
       mail.selected = id;
       emit({ type: "threads" });
       const thread = mail.threads.find((t) => t.id === id);

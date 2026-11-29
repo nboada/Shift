@@ -442,20 +442,25 @@ function scrollToLatest() {
 
 async function openThread(id: string) {
   $("#link-status").hidden = true;
-  if (mail.mailbox === "SCHEDULED") return editScheduled(id);
-  if (mail.mailbox === "DRAFT" && (await openDraft(id))) return;
+  if (mail.mailbox === "SCHEDULED") {
+    await editScheduled(id);
+    return false;
+  }
+  if (mail.mailbox === "DRAFT" && (await openDraft(id))) return false;
   picked.clear();
   pickAnchor = id;
   delete app.dataset.picked;
   if (compose.state?.inline) void compose.close();
   app.dataset.open = "";
+  if (id !== mail.selected) reader.replaceChildren();
   const opening = mail.openThread(id, show);
   setView("reader");
   const thread = mail.threads.find((t) => t.id === id);
   try {
-    await opening;
+    return await opening;
   } catch (e) {
     reader.innerHTML = `<div class="placeholder">${esc(String(e))}</div>`;
+    return false;
   }
   function show() {
     reader.innerHTML = `<div class="reader-head"><h1>${esc(mail.messages[0]?.subject || thread?.subject || "(no subject)")}</h1></div>`;
@@ -705,7 +710,9 @@ function act(action: string, id = mail.selected) {
   if (mail.mailbox === "SCHEDULED") return scheduledAction(action, t.id);
   // Replies need the thread's messages, so open it first.
   if (["reply", "replyAll", "forward", "aiReply"].includes(action) && t.id !== mail.selected) {
-    openThread(t.id).then(() => act(action, t.id));
+    openThread(t.id).then((opened) => {
+      if (opened && mail.selected === t.id) act(action, t.id);
+    });
     return;
   }
   switch (action) {
