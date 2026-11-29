@@ -1620,7 +1620,7 @@ async fn mark_all_read(
     Ok(())
 }
 
-/// Permanently deletes everything in Trash or Spam. Local first; if Gmail fails, the threads are fetched back.
+/// Empties Trash or Spam on the server before removing its cached copies.
 #[tauri::command]
 async fn empty_mailbox(
     app: AppHandle,
@@ -1631,17 +1631,13 @@ async fn empty_mailbox(
     if label != "TRASH" && label != "SPAM" {
         return Err(anyhow::anyhow!("Only Trash and Spam can be emptied").into());
     }
-    let mut removed = Vec::new();
     for a in s.scope(accounts.as_deref())? {
-        let ids: Vec<String> = db::thread_ids(&a.db(), &label)?;
-        db::delete_threads(&mut a.db(), &ids)?;
-        removed.push((a, ids));
-    }
-    let _ = app.emit(CHANGED, ());
-    if s.demo {
-        return Ok(());
-    }
-    for (a, ids) in removed {
+        let ids = db::thread_ids(&a.db(), &label)?;
+        if s.demo {
+            db::forget_binned(&mut a.db(), &ids, &label, true)?;
+            let _ = app.emit(CHANGED, ());
+            continue;
+        }
         if let Some(cfg) = &a.imap {
             let remote = async {
                 let mut session = imap_session(&a, cfg).await?;
@@ -1652,6 +1648,7 @@ async fn empty_mailbox(
                 refresh_imap(&app, &a, &ids);
                 return Err(e.into());
             }
+            let _ = app.emit(CHANGED, ());
             continue;
         }
         let token = a.access_token(&s.http).await?;
@@ -1677,12 +1674,13 @@ async fn empty_mailbox(
             }
             return Err(e.into());
         }
+        db::forget_binned(&mut a.db(), &ids, &label, false)?;
+        let _ = app.emit(CHANGED, ());
     }
     Ok(())
 }
 
-/// Permanently deletes the trashed messages of `ids` (Delete inside Trash). Local first: a conversation that's all in
-/// Trash leaves the cache, one with messages elsewhere just leaves Trash; if Gmail fails, the threads are fetched back.
+/// Permanently deletes the trashed messages of the selected conversations.
 #[tauri::command]
 async fn delete_forever(
     app: AppHandle,
@@ -1691,11 +1689,9 @@ async fn delete_forever(
     ids: Vec<String>,
 ) -> R<()> {
     let a = s.account(&account)?;
-    for id in &ids {
-        db::forget_trash(&a.db(), id)?;
-    }
-    let _ = app.emit(CHANGED, ());
     if s.demo {
+        db::forget_binned(&mut a.db(), &ids, "TRASH", true)?;
+        let _ = app.emit(CHANGED, ());
         return Ok(());
     }
     if let Some(cfg) = &a.imap {
@@ -1711,6 +1707,7 @@ async fn delete_forever(
             refresh_imap(&app, &a, &ids);
             return Err(e.into());
         }
+        let _ = app.emit(CHANGED, ());
         return Ok(());
     }
     let token = a.access_token(&s.http).await?;
@@ -1731,6 +1728,8 @@ async fn delete_forever(
         }
         return Err(e.into());
     }
+    db::forget_binned(&mut a.db(), &ids, "TRASH", false)?;
+    let _ = app.emit(CHANGED, ());
     Ok(())
 }
 

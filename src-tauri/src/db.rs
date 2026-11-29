@@ -489,22 +489,26 @@ pub fn all_thread_ids(conn: &Connection) -> Result<Vec<String>> {
 }
 
 /// In one transaction: one commit for the whole batch instead of one per thread.
-pub fn delete_threads(conn: &mut Connection, ids: &[String]) -> Result<()> {
+pub fn forget_binned(conn: &mut Connection, ids: &[String], label: &str, demo: bool) -> Result<()> {
+    let other = if label == "TRASH" { "SPAM" } else { "TRASH" };
     let tx = conn.transaction()?;
     for id in ids {
-        tx.execute("DELETE FROM threads WHERE id = ?1", [id])?;
+        tx.execute(
+            "DELETE FROM threads WHERE id=?1 AND live=0
+            AND EXISTS(SELECT 1 FROM thread_labels WHERE thread_id=?1 AND label_id=?2)
+            AND NOT EXISTS(SELECT 1 FROM thread_labels WHERE thread_id=?1 AND label_id=?3)",
+            params![id, label, other],
+        )?;
+        if tx.execute(
+            "DELETE FROM thread_labels WHERE thread_id=?1 AND label_id=?2",
+            params![id, label],
+        )? > 0
+            && !demo
+        {
+            tx.execute("UPDATE threads SET full=0 WHERE id=?1", [id])?;
+        }
     }
     tx.commit()?;
-    Ok(())
-}
-
-/// A thread's trashed messages were deleted for good: gone if it was all in Trash, otherwise just out of Trash.
-pub fn forget_trash(conn: &Connection, id: &str) -> Result<()> {
-    conn.execute("DELETE FROM threads WHERE id = ?1 AND live = 0", [id])?;
-    conn.execute(
-        "DELETE FROM thread_labels WHERE thread_id = ?1 AND label_id = 'TRASH'",
-        [id],
-    )?;
     Ok(())
 }
 
@@ -1215,8 +1219,16 @@ mod tests {
         c.execute_batch(SCHEMA).unwrap();
         upsert_thread(&mut c, &convo("binned", &[&["TRASH"]]), false).unwrap();
         upsert_thread(&mut c, &convo("part", &[&["INBOX"], &["TRASH"]]), false).unwrap();
-        forget_trash(&c, "binned").unwrap();
-        forget_trash(&c, "part").unwrap();
+        upsert_thread(&mut c, &convo("mixed", &[&["SPAM"], &["TRASH"]]), true).unwrap();
+        forget_binned(
+            &mut c,
+            &["binned".into(), "part".into(), "mixed".into()],
+            "TRASH",
+            false,
+        )
+        .unwrap();
+        assert_eq!(thread_ids(&c, "SPAM").unwrap(), ["mixed"]);
+        assert!(!is_full(&c, "mixed"));
         assert!(
             threads(&c, Some("TRASH")).unwrap().is_empty(),
             "nothing left in Trash"

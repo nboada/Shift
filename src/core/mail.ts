@@ -443,7 +443,7 @@ export function createMailCore(
       for (const t of list) byAccount.set(t.account, [...(byAccount.get(t.account) ?? []), t.id]);
       await Promise.all(
         [...byAccount].map(([account, ids]) =>
-          invoke("delete_forever", { account, ids }).catch((e) => emit({ type: "error", message: String(e) })),
+          invoke("delete_forever", { account, ids }).catch((e) => {mail.refresh();emit({ type: "error", message: String(e) });}),
         ),
       );
     },
