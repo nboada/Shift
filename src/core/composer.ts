@@ -409,15 +409,15 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     if (!s || submitting.has(s)) return false;
     const problem = recipientProblem(fields());
     if (problem) return (view.error(problem), false);
-    if (at.getTime() <= Date.now()) return (view.error("Pick a time in the future"), false);
+    if (!(at.getTime() > Date.now())) return (view.error("Pick a time in the future"), false);
     submitting.add(s);
     await filesReady(s);
     if (state !== s) return (submitting.delete(s), false);
     const draft = payload(s);
     const f = fields();
     // Saved to Gmail Drafts first, so the email is safe there (and visible on other devices) until it goes out.
-    await save(s, draft);
     try {
+      if (!(await save(s, draft))) throw new Error("Couldn't save the latest draft. Check your connection and schedule it again.");
       const id = await invoke<number>("schedule_send", {
         account: s.account,
         draft,

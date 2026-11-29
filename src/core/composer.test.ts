@@ -266,14 +266,16 @@ test("a send with Undo isn't scheduled when its draft can't be saved", async () 
   expect(ui.errors.at(-1)).toMatch(/wasn't sent/);
 });
 
-test("Send later saves the draft first, and schedule_send refuses without a draft id", async () => {
+test("Send later keeps the composer open if the latest edit to a saved draft cannot be saved", async () => {
   const at = new Date(Date.now() + 3_600_000);
   const { backend, ui, compose } = setup();
   await compose.write();
+  ui.type({ to: "ben@example.net", body: "Before editing" });
+  await compose.save();
   backend.failing.add("save_draft");
-  ui.type({ to: "ben@example.net", body: "Later" });
+  ui.type({ body: "Later" });
   expect(await compose.schedule(at)).toBe(false);
-  expect(backend.of("schedule_send")[0].args.draftId).toBeNull();
+  expect(backend.of("schedule_send")).toHaveLength(0);
   expect(backend.scheduled.size).toBe(0);
   expect(ui.isOpen()).toBe(true);
 
@@ -287,8 +289,9 @@ test("Send later refuses a time in the past", async () => {
   const { backend, ui, compose } = setup();
   await compose.write();
   ui.type({ to: "ben@example.net" });
+  expect(await compose.schedule(new Date(NaN))).toBe(false);
   expect(await compose.schedule(new Date(Date.now() - 1000))).toBe(false);
-  expect(ui.errors).toEqual(["Pick a time in the future"]);
+  expect(ui.errors).toEqual(["Pick a time in the future", "Pick a time in the future"]);
   expect(backend.of("save_draft")).toHaveLength(0);
 });
 
