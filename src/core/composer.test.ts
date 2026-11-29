@@ -470,11 +470,19 @@ test("discarding deletes the saved draft after any save under way", async () => 
 
 test("a reopened draft waits for its Gmail draft id before saving, and picks up its Bcc", async () => {
   const { backend, ui, compose } = setup(fakeMail({ threads: [{ id: "t9", account: ME } as never] }));
-  backend.threads.set("t9", [message({ id: "m9", draft:true, sender: ME, recipients: "ben@example.net", cc: "", subject: "Plan" }), message({id:"newer",subject:"Received later"})]);
+  backend.threads.set("t9", [
+    message({ id: "m9", draft: true, sender: ME, recipients: "ben@example.net", cc: "", subject: "Plan" }),
+    message({ id: "newer", subject: "Received later" }),
+  ]);
   backend.found.set("t9", ["r-42", "m9", "boss@example.net"]);
   backend.delays.set("find_draft", 30);
   let bcc = "";
-  expect(await compose.openDraft("t9", (b) => {bcc=b;ui.type({bcc:b});})).toBe(true);
+  expect(
+    await compose.openDraft("t9", (b) => {
+      bcc = b;
+      ui.type({ bcc: b });
+    }),
+  ).toBe(true);
   expect(ui.shown[0].fields.subject).toBe("Plan");
   ui.type({ body: "Edited right away" });
   compose.touch();
@@ -525,7 +533,7 @@ test("an AI reply gets each email's own words, not the quoted history under it",
   const { backend, compose, mail } = setup(fakeMail({ selected: "t1", messages: [message(), latest] }));
   await compose.reply("reply", latest);
   mail.selected = "other";
-  mail.messages = [message({text:"Another account's conversation"})];
+  mail.messages = [message({ text: "Another account's conversation" })];
   await compose.aiReply("");
   const { conversation } = backend.of("ai_draft_reply")[0].args;
   expect(conversation).toContain("Here is our feedback on the wireframes.");
@@ -543,20 +551,20 @@ test("an email's own text stops where its quoted history starts, and one that's 
 });
 
 test("sending immediately after picking a file waits for its contents", async () => {
-  const {compose, backend, ui} = setup();
+  const { compose, backend, ui } = setup();
   await compose.write();
-  ui.type({to:"ben@example.net"});
+  ui.type({ to: "ben@example.net" });
   let release!: () => void;
-  const waiting = new Promise<void>(r => release = r);
-  const picking = compose.addFiles([{name:"map.pdf",size:1} as File], async f => {
+  const waiting = new Promise<void>((r) => (release = r));
+  const picking = compose.addFiles([{ name: "map.pdf", size: 1 } as File], async (f) => {
     await waiting;
-    return {name:f.name,size:1,mime:"application/pdf",data:"YQ=="};
+    return { name: f.name, size: 1, mime: "application/pdf", data: "YQ==" };
   });
   const sending = compose.send();
   await flush();
   expect(backend.of("send")).toHaveLength(0);
   release();
-  await Promise.all([picking,sending]);
+  await Promise.all([picking, sending]);
   expect(backend.of("send")[0].args.draft.attachments[0].name).toBe("map.pdf");
 });
 

@@ -451,7 +451,7 @@ test("a draft that's been sent counts as a change to the open conversation", asy
 });
 
 test("switching threads clears the previous reply context even when the new thread fails to load", async () => {
-  const {core, backend} = setup();
+  const { core, backend } = setup();
   await core.loadThreads();
   await core.openThread("t2");
   expect(core.messages).toHaveLength(1);
@@ -463,22 +463,25 @@ test("switching threads clears the previous reply context even when the new thre
 });
 
 test("scrolling beyond 1000 cached conversations expands the local list before fetching remotely", async () => {
-  const row = { id:"t",labels:"INBOX",date:0 } as Thread;
+  const row = { id: "t", labels: "INBOX", date: 0 } as Thread;
   const limits: number[] = [];
-  const core = createMailCore(async <T>(cmd: string, args?: Record<string, unknown>) => {
-    expect(cmd).toBe("threads");
-    const limit = Number(args?.limit);
-    limits.push(limit);
-    return Array.from({length:Math.min(limit,1050)},(_,i)=>({...row,id:String(i)})) as T;
-  }, () => {});
+  const core = createMailCore(
+    async <T>(cmd: string, args?: Record<string, unknown>) => {
+      expect(cmd).toBe("threads");
+      const limit = Number(args?.limit);
+      limits.push(limit);
+      return Array.from({ length: Math.min(limit, 1050) }, (_, i) => ({ ...row, id: String(i) })) as T;
+    },
+    () => {},
+  );
   await core.loadThreads();
   await core.loadMore();
-  expect(limits).toEqual([1000,2000]);
+  expect(limits).toEqual([1000, 2000]);
   expect(core.threads.length).toBe(1050);
 });
 
 test("a slow label request from the last scope cannot replace the current counts", async () => {
-  const {core, backend, events} = setup();
+  const { core, backend, events } = setup();
   backend.delays.set(`labels ${ANA}`, 30);
   core.setScope([ANA]);
   const first = core.loadLabels();
@@ -486,16 +489,16 @@ test("a slow label request from the last scope cannot replace the current counts
   core.setScope([WORK]);
   await core.loadLabels();
   await first;
-  expect(events.filter(e => e.type === "labels")).toHaveLength(1);
-  expect(backend.calls.filter(c => c === "labels")).toHaveLength(4);
+  expect(events.filter((e) => e.type === "labels")).toHaveLength(1);
+  expect(backend.calls.filter((c) => c === "labels")).toHaveLength(4);
 });
 
 test("Undo of a move keeps a user label the thread already had", async () => {
-  const {core, backend} = setup([stored(ANA,"t","Demo",1,"INBOX","Label_1")]);
+  const { core, backend } = setup([stored(ANA, "t", "Demo", 1, "INBOX", "Label_1")]);
   await core.loadThreads();
-  await core.undoableAll(core.threads,["Label_1"],["INBOX"]);
+  await core.undoableAll(core.threads, ["Label_1"], ["INBOX"]);
   await core.undo();
-  expect([...backend.mail[0].labels].sort()).toEqual(["INBOX","Label_1"]);
+  expect([...backend.mail[0].labels].sort()).toEqual(["INBOX", "Label_1"]);
 });
 
 test("the reader reuses recent bodies and releases older conversations", async () => {
