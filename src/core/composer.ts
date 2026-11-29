@@ -88,20 +88,22 @@ export function editorContent(editor: Editor, account: string | undefined) {
 
 /** After a From change: the new account's signature replaces the old one, unless the old block no longer appears as inserted (edited). */
 export function swapSignature(editor: Editor, from: string, to: string) {
+  const before = signatureBlock(from);
+  const after = signatureBlock(to);
+  if (!before) {
+    if (after) editor.commands.insertContentAt(messageEnd(editor.state.doc), after, { updateSelection: false });
+    return;
+  }
   const exts = editor.extensionManager.extensions;
   const normal = (html: string) => (html ? generateHTML(generateJSON(html, exts), exts) : "");
-  const [before, after] = [normal(signatureBlock(from)), normal(signatureBlock(to))];
   const body = editor.getHTML();
-  // shortcut: from an account without a signature, the new one is only added to emails without a quote (at the end); place it above the quote if forwards need it.
-  const next = before
-    ? body.includes(before)
-      ? body.replace(before, () => after)
-      : null
-    : body.includes("<blockquote")
-      ? null
-      : body + after;
-  // Always reset when found, even if unchanged: it rebuilds the HTML signature's preview for the new account.
-  if (next !== null) editor.chain().setContent(next, { emitUpdate: false }).setTextSelection(0).run();
+  const previous = normal(before);
+  if (!body.includes(previous)) return;
+  const { from: start, to: end } = editor.state.selection;
+  editor.chain()
+    .setContent(body.replace(previous, () => normal(after)), { emitUpdate: false })
+    .setTextSelection({ from: start, to: end })
+    .run();
 }
 
 /** The editing instructions in the Write with AI menu. */
