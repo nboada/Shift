@@ -2980,7 +2980,14 @@ listen("before-quit", async () => {
   } catch (e) {
     await getCurrentWindow().show();
     await getCurrentWindow().setFocus();
-    toast(String(e), { kind: "error" });
+    // Asked rather than refused outright, so an offline draft can't keep Shift (or a logout) from quitting forever.
+    const quit = await ask({
+      title: "Quit without saving?",
+      message: `${String(e)} Quitting now loses the changes since the last save.`,
+      confirm: "Quit anyway",
+      danger: true,
+    });
+    if (quit) await invoke("quit_now");
   }
 });
 initUpdates(saveBeforeQuit);
