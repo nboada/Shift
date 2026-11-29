@@ -10,7 +10,7 @@ const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 // Full access: permanently deleting mail (Empty Trash/Spam) is refused under gmail.modify.
 const SCOPE: &str = "https://mail.google.com/";
-const KEYCHAIN_SERVICE: &str = "au.com.talkk.shift";
+pub const KEYCHAIN_SERVICE: &str = "au.com.talkk.shift";
 /// Single-account builds stored one token under this name; it moves to the per-account name on first launch.
 const LEGACY_KEYCHAIN_USER: &str = "google-refresh-token";
 
@@ -80,23 +80,19 @@ pub fn keychain_entry(service: &str, user: &str) -> Result<keyring_core::Entry> 
     Ok(keyring::Entry::new(service, user)?.inner)
 }
 
-/// One Keychain item per account, so each Google account keeps its own refresh token.
-fn keychain(email: &str) -> Result<keyring_core::Entry> {
-    keychain_entry(
-        KEYCHAIN_SERVICE,
-        &format!("{LEGACY_KEYCHAIN_USER}:{}", email.to_lowercase()),
-    )
+/// The Keychain item name for an account, so each Google account keeps its own refresh token.
+pub fn credential_user(email: &str) -> String {
+    format!("{LEGACY_KEYCHAIN_USER}:{}", email.to_lowercase())
 }
 
 pub fn store_refresh(email: &str, refresh: &str) -> Result<()> {
-    keychain(email)?.set_password(refresh)?;
-    Ok(())
+    crate::cloud::set_secret(KEYCHAIN_SERVICE, &credential_user(email), refresh)
 }
 
 /// Tells Google to revoke Shift's access for this account, so signing out ends the grant, not just the local copy.
 /// Best effort: a failure (offline, already revoked) still lets the sign-out finish.
 pub async fn revoke(http: &reqwest::Client, email: &str) {
-    let Ok(token) = keychain(email).and_then(|e| Ok(e.get_password()?)) else {
+    let Ok(token) = password(email) else {
         return;
     };
     if let Err(e) = http
@@ -111,13 +107,11 @@ pub async fn revoke(http: &reqwest::Client, email: &str) {
 
 /// An IMAP account's password, kept in the same Keychain item a Google account keeps its refresh token in.
 pub fn password(email: &str) -> Result<String> {
-    Ok(keychain(email)?.get_password()?)
+    crate::cloud::get_secret(KEYCHAIN_SERVICE, &credential_user(email))
 }
 
 pub fn forget(email: &str) {
-    if let Ok(e) = keychain(email) {
-        let _ = e.delete_credential();
-    }
+    crate::cloud::delete_secret(KEYCHAIN_SERVICE, &credential_user(email));
 }
 
 /// Moves a token saved by the single-account version to this account's own Keychain item.
@@ -325,9 +319,8 @@ fn refresh_form<'a>(
 
 pub async fn refresh(http: &reqwest::Client, email: &str) -> Result<Token> {
     let (client_id, secret) = client()?;
-    let refresh = keychain(email)?
-        .get_password()
-        .with_context(|| format!("{email} is signed out; sign in again"))?;
+    let refresh =
+        password(email).with_context(|| format!("{email} is signed out; sign in again"))?;
     let resp = http
         .post(TOKEN_URL)
         .form(&refresh_form(&client_id, &secret, &refresh))

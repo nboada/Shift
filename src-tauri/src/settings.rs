@@ -4,8 +4,6 @@ use anyhow::{Result, bail};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-const KEYCHAIN_SERVICE: &str = "au.com.talkk.shift";
-
 pub fn path(dir: &Path) -> PathBuf {
     dir.join("settings.json")
 }
@@ -57,8 +55,12 @@ pub fn notifications(dir: &Path) -> Notifications {
     }
 }
 
-fn ai_entry(provider: &str) -> Result<keyring_core::Entry> {
-    // Provider ids come from the UI; keep them to a safe charset before naming a Keychain item.
+/// The Keychain item name for a provider's key. Provider ids come from the UI; keep them to a safe charset first.
+pub fn ai_credential_user(provider: &str) -> String {
+    format!("ai-{provider}")
+}
+
+fn ai_user(provider: &str) -> Result<String> {
     if provider.is_empty()
         || provider.len() > 32
         || !provider
@@ -67,7 +69,7 @@ fn ai_entry(provider: &str) -> Result<keyring_core::Entry> {
     {
         bail!("invalid provider id");
     }
-    crate::auth::keychain_entry(KEYCHAIN_SERVICE, &format!("ai-{provider}"))
+    Ok(ai_credential_user(provider))
 }
 
 pub fn set_ai_key(provider: &str, key: &str) -> Result<()> {
@@ -75,12 +77,11 @@ pub fn set_ai_key(provider: &str, key: &str) -> Result<()> {
     if key.is_empty() {
         bail!("API key is empty");
     }
-    ai_entry(provider)?.set_password(key)?;
-    Ok(())
+    crate::cloud::set_secret(crate::auth::KEYCHAIN_SERVICE, &ai_user(provider)?, key)
 }
 
 pub fn get_ai_key(provider: &str) -> Option<String> {
-    ai_entry(provider).ok()?.get_password().ok()
+    crate::cloud::get_secret(crate::auth::KEYCHAIN_SERVICE, &ai_user(provider).ok()?).ok()
 }
 
 /// AI auto-label rules: the labels the user described in Settings → AI, by name. None while auto-label is off.
@@ -107,13 +108,11 @@ pub fn follow_up_labels(dir: &Path) -> Option<(String, String)> {
 }
 
 pub fn has_ai_key(provider: &str) -> bool {
-    ai_entry(provider)
-        .and_then(|e| Ok(e.get_password()?))
-        .is_ok()
+    get_ai_key(provider).is_some()
 }
 
 pub fn delete_ai_key(provider: &str) -> Result<()> {
-    let _ = ai_entry(provider)?.delete_credential();
+    crate::cloud::delete_secret(crate::auth::KEYCHAIN_SERVICE, &ai_user(provider)?);
     Ok(())
 }
 
@@ -134,7 +133,7 @@ mod tests {
         assert_eq!(sync_seconds(&dir), 15, "clamped to minimum");
         assert_eq!(load(&dir)["general"]["syncSeconds"], 5);
         assert!(save(&dir, &serde_json::json!([1])).is_err());
-        assert!(ai_entry("../evil").is_err());
+        assert!(ai_user("../evil").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

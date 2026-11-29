@@ -1,5 +1,6 @@
 mod ai;
 mod auth;
+mod cloud;
 mod db;
 mod demo;
 #[cfg(test)]
@@ -847,6 +848,7 @@ async fn sync_imap(app: &AppHandle, a: &Account, cfg: &imap::Config) -> anyhow::
 
 /// Brackets a sync with `syncing` events so the UI can show progress.
 async fn sync(app: &AppHandle) {
+    cloud::sync(app).await;
     let _ = app.emit("syncing", true);
     sync_all(app).await;
     let _ = app.emit("syncing", false);
@@ -1526,6 +1528,7 @@ async fn add_account(app: AppHandle, s: tauri::State<'_, State>) -> R<String> {
         )
         .into());
     }
+    cloud::note_signed_in(&s.dir, &email).await;
     auth::store_refresh(&email, &refresh)?;
     let account = match s.account(&email) {
         Ok(existing) => existing, // signing in again to an account that's already here just refreshes its login
@@ -1541,6 +1544,7 @@ async fn add_account(app: AppHandle, s: tauri::State<'_, State>) -> R<String> {
         }
     };
     *account.token.lock().await = Some(token);
+    cloud::sync(&app).await;
     spawn_sync(&app);
     Ok(email)
 }
@@ -1571,6 +1575,7 @@ async fn add_imap_account(
         Ok(a) => a.cache_path()?,
         Err(_) => new_account_path(&s.dir, &email)?,
     };
+    cloud::note_signed_in(&s.dir, &email).await;
     auth::store_refresh(&email, &password)?;
     let conn = db::open(&path)?;
     db::set_meta(&conn, "email", &email)?;
@@ -1585,19 +1590,20 @@ async fn add_imap_account(
         accounts.retain(|x| !x.email.eq_ignore_ascii_case(&email));
         accounts.push(a);
     }
+    cloud::sync(&app).await;
     spawn_sync(&app);
     Ok(email)
 }
 
-/// Removes one account from this Mac: its Keychain login and its local mail. Gmail itself is untouched.
-#[tauri::command]
-async fn sign_out(s: tauri::State<'_, State>, account: String) -> R<()> {
-    let a = s.account(&account)?;
+/// Removes one account from this Mac: its Keychain login and its local mail. Gmail itself is untouched. `revoke` also
+/// ends Shift's Google grant; an account removed because another Mac signed out has been revoked there already.
+async fn remove_account(s: &State, account: &str, revoke: bool) -> anyhow::Result<()> {
+    let a = s.account(account)?;
     s.accounts
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|x| !Arc::ptr_eq(x, &a));
-    if !s.demo && a.imap.is_none() {
+    if revoke && !s.demo && a.imap.is_none() {
         auth::revoke(&s.http, &a.email).await;
     }
     if !s.demo {
@@ -1610,6 +1616,17 @@ async fn sign_out(s: tauri::State<'_, State>, account: String) -> R<()> {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn sign_out(app: AppHandle, s: tauri::State<'_, State>, account: String) -> R<()> {
+    let email = s.account(&account)?.email.clone();
+    remove_account(&s, &account, true).await?;
+    if !s.demo {
+        cloud::note_signed_out(&s.dir, &email).await;
+        cloud::sync(&app).await;
     }
     Ok(())
 }
@@ -3257,8 +3274,12 @@ fn get_settings(s: tauri::State<State>) -> serde_json::Value {
 }
 
 #[tauri::command(async)]
-fn set_settings(s: tauri::State<State>, value: serde_json::Value) -> R<()> {
-    Ok(settings::save(&s.dir, &value)?)
+fn set_settings(app: AppHandle, s: tauri::State<State>, value: serde_json::Value) -> R<()> {
+    settings::save(&s.dir, &value)?;
+    if cloud::wants_sync(s.demo, &value) {
+        tauri::async_runtime::spawn(async move { cloud::sync(&app).await });
+    }
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -3376,6 +3397,7 @@ pub fn run() {
                 ai_http: ai::client()?,
             });
             let s = app.state::<State>();
+            cloud::init(demo, cloud::wants_sync(demo, &settings::load(&s.dir)));
             let onboarded = settings::load(&s.dir)["onboarding"]["done"].as_bool() == Some(true);
             if onboarded && !s.all().is_empty() {
                 ask_to_notify(app.handle());
@@ -3501,6 +3523,8 @@ pub fn run() {
             attachment_data,
             open_attachment,
             set_settings,
+            cloud::cloud_status,
+            cloud::set_cloud_sync,
             set_ai_key,
             has_ai_key,
             delete_ai_key
@@ -3767,6 +3791,10 @@ mod tests {
         assert!(!app.exists());
         assert_eq!(settings::load(&demo), serde_json::json!({}));
         assert!(require_live_account(true).is_err());
+        assert!(!cloud::wants_sync(
+            true,
+            &serde_json::json!({"general":{"icloudSync":true}})
+        ));
         assert_eq!(
             settings::load(&storage_dir(app, false).unwrap())["composer"]["signature"],
             "Fixture"
