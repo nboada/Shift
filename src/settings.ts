@@ -57,6 +57,8 @@ export const DEFAULTS = {
     defaultFrom: "",
     quoteOriginal: true,
     undoSendSeconds: 3,
+    /** Ask before sending without a subject, or with an attachment mentioned but none attached. */
+    checkBeforeSend: true,
   },
   accessibility: {
     zoom: 100,

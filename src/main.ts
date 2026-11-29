@@ -1630,6 +1630,7 @@ const compose = createComposer(mail, {
   },
   quote: quoted,
   toast,
+  confirm: (title, message, yes) => ask({ title, message, confirm: yes }),
   where: inMail,
 });
 

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import type { OutFile } from "../attachments";
 import { settings } from "../settings";
-import { type ComposeState, type ComposeView, createComposer, messageText } from "./composer";
+import { type ComposeState, type ComposeView, createComposer, messageText, sendWarning } from "./composer";
 import type { Fields, MailCore, Message, Scheduled } from "./mail";
 
 const ME = "ana@example.com";
@@ -592,4 +592,36 @@ test("quit and update restart wait for the draft to reach storage", async () => 
   await compose.flush();
   expect(backend.drafts.size).toBe(1);
   expect(ui.isOpen()).toBe(false);
+});
+
+test("sendWarning: a mentioned file that isn't attached, then a missing subject", () => {
+  expect(sendWarning("Report", "Please see the attached report", 0)?.title).toBe("Send without an attachment?");
+  expect(sendWarning("Informe", "Te envío el informe adjunto", 0)?.title).toBe("Send without an attachment?");
+  expect(sendWarning("Report", "Please see the attached report", 1)).toBeNull();
+  expect(sendWarning("  ", "Hi", 0)?.title).toBe("Send without a subject?");
+  expect(sendWarning("Lunch", "Detached house for sale? Shall we meet?", 0)).toBeNull();
+});
+
+test("Check before sending asks first, and going back keeps the email open", async () => {
+  const { backend, ui, compose } = setup();
+  const asked: string[] = [];
+  let answer = false;
+  ui.view.confirm = async (title) => (asked.push(title), answer);
+  ui.view.read = () => ({ fields: { to: "ben@example.net", subject: "" }, text: "Hi", html: "Hi", written: 2, own: "Hi" });
+  await compose.write();
+  await compose.send();
+  expect(asked).toEqual(["Send without a subject?"]);
+  expect(backend.of("send")).toHaveLength(0);
+  expect(ui.isOpen()).toBe(true);
+
+  answer = true;
+  await compose.send();
+  expect(backend.of("send")).toHaveLength(1);
+
+  settings.composer.checkBeforeSend = false;
+  await compose.write();
+  await compose.send();
+  settings.composer.checkBeforeSend = true;
+  expect(asked).toHaveLength(2);
+  expect(backend.of("send")).toHaveLength(2);
 });

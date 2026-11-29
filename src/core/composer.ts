@@ -32,7 +32,7 @@ export type ComposeState = Required<ComposeOptions>;
 
 /** What the open composer holds: the fields as typed (`body` is the editor's HTML), the email as sent, and how many
  * characters the user wrote above the signature and the quote. */
-export type Content = { fields: Fields; text: string; html: string; written: number };
+export type Content = { fields: Fields; text: string; html: string; written: number; own?: string };
 
 /** A new email becomes a draft once this much is written (body plus a subject of its own), so a stray keystroke or a
  * From switch doesn't leave a draft holding only the signature. Recipients or files make one at once. */
@@ -60,6 +60,8 @@ export type ComposeView = {
   /** The quoted original for a reply or forward, under `header`. */
   quote(m: Message, header: string): string;
   toast(msg: string, opts?: ToastOptions): Toast;
+  /** Asks a yes/no question (Check before sending); without it the composer doesn't ask. */
+  confirm?(title: string, message: string, yes: string): Promise<boolean>;
   /** Where drafts are kept, for messages: "in Gmail" or "on your mail server". */
   where(): string;
 };
@@ -79,11 +81,27 @@ export function editorContent(editor: Editor, account: string | undefined) {
   const sigHtml = signatureFor(account).html;
   const sigText =
     new DOMParser().parseFromString(sigHtml.replace(/<br\s*\/?>/gi, "\n"), "text/html").body.textContent ?? "";
+  const own = editor.state.doc.textBetween(0, messageEnd(editor.state.doc), " ").replace(/\s+/g, " ").trim();
   return {
     text: docToText(editor.state.doc, sigText),
     html: emailHtml(editor.getHTML(), sigHtml),
-    written: editor.state.doc.textBetween(0, messageEnd(editor.state.doc), " ").replace(/\s+/g, " ").trim().length,
+    written: own.length,
+    own,
   };
+}
+
+// "attached", "attachment", "enclosed", "adjunto", "pièce jointe", "anbei", "allegato": the words people write when
+// they mean to add a file.
+const MENTIONS_FILE =
+  /\b(attach(ed|ing|ment|ments)?|enclosed|i'?ve included|adjunt[oa]s?|te env[ií]o|pi[eè]ces? jointes?|ci-joint|anbei|im anhang|allegat[oi])\b/i;
+
+/** Why the email may not be ready to go: a missing subject, or a file mentioned (in what the user wrote) but not
+ * attached. Null when it looks fine. */
+export function sendWarning(subject: string, own: string, files: number): { title: string; message: string } | null {
+  if (!files && MENTIONS_FILE.test(own))
+    return { title: "Send without an attachment?", message: "Your email mentions an attachment, but there isn't one." };
+  if (!subject.trim()) return { title: "Send without a subject?", message: "This email has no subject." };
+  return null;
 }
 
 /** After a From change: the new account's signature replaces the old one, unless the old block no longer appears as inserted (edited). */
@@ -365,6 +383,15 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     return next;
   }
 
+  /** Check before sending: false when the user chose to go back to the email. */
+  async function readyToSend(s: ComposeState) {
+    if (!settings.composer.checkBeforeSend || !view.confirm) return true;
+    const c = view.read();
+    const warning = sendWarning(c.fields.subject ?? "", c.own ?? "", s.attachments.length);
+    if (!warning) return true;
+    return (await view.confirm(warning.title, warning.message, "Send anyway")) && state === s;
+  }
+
   async function send() {
     const s = state;
     if (!s || submitting.has(s)) return;
@@ -376,6 +403,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       submitting.delete(s);
       return view.error(problem);
     }
+    if (!(await readyToSend(s))) return void submitting.delete(s);
     const draft = payload(s);
     const f = fields();
     // Let any pending save finish first, so it can't recreate the draft after it's been sent.
@@ -460,6 +488,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       submitting.delete(s);
       return (view.error("Pick a time in the future"), false);
     }
+    if (!(await readyToSend(s))) return (submitting.delete(s), false);
     const draft = payload(s);
     const f = fields();
     // Saved to Gmail Drafts first, so the email is safe there (and visible on other devices) until it goes out.

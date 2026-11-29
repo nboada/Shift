@@ -691,6 +691,11 @@ const render: Record<string, () => string> = {
           )
         : "") +
         row(
+          "Check before sending",
+          toggle("composer.checkBeforeSend"),
+          "Asks first when an email has no subject, or mentions an attachment that isn't there.",
+        ) +
+        row(
           "Undo send",
           segmented("composer.undoSendSeconds", [
             [0, "Off"],
