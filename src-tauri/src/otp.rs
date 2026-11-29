@@ -194,6 +194,7 @@ pub fn find(subject: &str, body: &str) -> Option<String> {
         let near = tokens(unit).into_iter().find(|t| {
             cues.iter()
                 .any(|c| gap((c.0, c.1), (t.start, t.end)) <= NEAR)
+                && !names_something(&ws, t)
                 && code(unit, t).is_some()
         });
         if let Some(t) = near {
@@ -206,6 +207,17 @@ pub fn find(subject: &str, body: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// "account 55123456", "ID: A1B2C3D4": the word just before says what the number is, and it isn't a code to type.
+fn names_something(ws: &[(usize, usize, String)], t: &Token) -> bool {
+    const NAMED: &[&str] = &[
+        "account", "acct", "id", "customer", "member", "user", "username", "client",
+    ];
+    ws.iter()
+        .rev()
+        .find(|w| w.1 <= t.start)
+        .is_some_and(|w| NAMED.contains(&w.2.as_str()))
 }
 
 fn is_cue(word: &str) -> bool {
@@ -599,6 +611,11 @@ mod tests {
             ("Weekly digest", "482913 people read this week's issue."),
             ("Meeting", "Join the meeting, dial-in access code 482913"),
             ("Your booking", "Confirmation code: XJ4K2P"),
+            (
+                "Security alert",
+                "The password for account 55123456 was changed.",
+            ),
+            ("Hello", "Your verification ID: A1B2C3D4"),
         ];
         for (subject, body) in cases {
             assert_eq!(code_in(subject, body), None, "{subject} / {body}");
