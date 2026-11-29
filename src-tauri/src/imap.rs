@@ -635,6 +635,12 @@ fn store(
             "INSERT INTO imap_messages (id, thread_id, msgid, refs, date, raw) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![id, thread, msgid.unwrap_or_default(), refs.join(" "), date, raw],
         )?;
+        for r in &refs {
+            c.execute(
+                "INSERT OR IGNORE INTO imap_refs (ref, id) VALUES (?1, ?2)",
+                [r, &id],
+            )?;
+        }
     }
     c.execute(
         "INSERT OR REPLACE INTO imap_uids (folder, uid, id, flags) VALUES (?1, ?2, ?3, ?4)",
@@ -662,7 +668,7 @@ fn thread_for(c: &Connection, msgid: Option<&str>, refs: &[String], id: &str) ->
     if let Some(own) = msgid {
         let found: Option<String> = c
             .query_row(
-                "SELECT thread_id FROM imap_messages WHERE instr(refs, ?1) > 0",
+                "SELECT m.thread_id FROM imap_refs r JOIN imap_messages m ON m.id = r.id WHERE r.ref = ?1",
                 [own],
                 |row| row.get(0),
             )

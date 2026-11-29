@@ -46,10 +46,13 @@ CREATE INDEX IF NOT EXISTS imap_messages_msgid ON imap_messages(msgid);
 CREATE TABLE IF NOT EXISTS imap_uids (
   folder TEXT NOT NULL, uid INTEGER NOT NULL, id TEXT NOT NULL, flags TEXT NOT NULL, PRIMARY KEY (folder, uid)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS imap_uids_id ON imap_uids(id);
+CREATE TABLE IF NOT EXISTS imap_refs (
+  ref TEXT NOT NULL, id TEXT NOT NULL REFERENCES imap_messages(id) ON DELETE CASCADE, PRIMARY KEY (ref, id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS imap_refs_id ON imap_refs(id);
 ";
 
 /// Schema version, kept in `PRAGMA user_version`. Bump it and add an `if version < N` step to `open` for each change.
-const VERSION: i64 = 7;
+const VERSION: i64 = 8;
 
 pub fn open(path: &std::path::Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
@@ -112,6 +115,17 @@ pub fn open(path: &std::path::Path) -> Result<Connection> {
     if version < 7 {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS pending_ops_thread ON pending_ops(thread_id)",
+        )?;
+    }
+    if version < 8 {
+        // Each IMAP message's references, one row each, so threading a new message is a lookup, not a scan.
+        tx.execute_batch(
+            "WITH RECURSIVE split(id, ref, rest) AS (
+               SELECT id, '', refs || ' ' FROM imap_messages
+               UNION ALL
+               SELECT id, substr(rest, 1, instr(rest, ' ') - 1), substr(rest, instr(rest, ' ') + 1)
+               FROM split WHERE rest <> '')
+             INSERT OR IGNORE INTO imap_refs (ref, id) SELECT ref, id FROM split WHERE ref <> ''",
         )?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {VERSION}"))?;
@@ -380,7 +394,7 @@ pub fn set_meta(conn: &Connection, k: &str, v: &str) -> Result<()> {
 }
 
 pub fn wipe(conn: &Connection) -> Result<()> {
-    conn.execute_batch("DELETE FROM messages; DELETE FROM thread_labels; DELETE FROM threads; DELETE FROM labels; DELETE FROM meta; DELETE FROM ai_labels; DELETE FROM imap_uids; DELETE FROM imap_messages; DELETE FROM imap_folders;")?;
+    conn.execute_batch("DELETE FROM messages; DELETE FROM thread_labels; DELETE FROM threads; DELETE FROM labels; DELETE FROM meta; DELETE FROM ai_labels; DELETE FROM imap_uids; DELETE FROM imap_refs; DELETE FROM imap_messages; DELETE FROM imap_folders;")?;
     Ok(())
 }
 
@@ -1669,6 +1683,43 @@ mod tests {
         let mut labels = thread_label_ids(&c, "t").unwrap();
         labels.sort();
         assert_eq!(labels, ["INBOX", "STARRED", "UNREAD"]);
+    }
+
+    #[test]
+    fn upgrading_to_8_indexes_existing_imap_references() {
+        let path = std::env::temp_dir().join(format!("shift-v8-{}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(SCHEMA).unwrap();
+            c.execute_batch("DROP TABLE imap_refs; PRAGMA user_version = 7;")
+                .unwrap();
+            c.execute(
+                "INSERT INTO imap_messages (id, thread_id, msgid, refs, date, raw) VALUES ('m2', 't1', '<2@x>', '<1@x> <0@x>', 1, x'')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO imap_messages (id, thread_id, msgid, refs, date, raw) VALUES ('m1', 't1', '<1@x>', '', 1, x'')",
+                [],
+            )
+            .unwrap();
+        }
+        let c = open(&path).unwrap();
+        let mut refs: Vec<(String, String)> = c
+            .prepare("SELECT ref, id FROM imap_refs ORDER BY ref")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        refs.sort();
+        assert_eq!(
+            refs,
+            [("<0@x>".into(), "m2".into()), ("<1@x>".into(), "m2".into())]
+        );
+        drop(c);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
