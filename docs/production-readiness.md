@@ -1,0 +1,43 @@
+# Shift release-candidate review
+
+29 November 2026 · macOS · `prod-ready/astra`
+
+The branch passes the automated checks and the native demo exercises the core reading and writing flows. Public release still depends on provider interoperability, Google OAuth verification status, and a signed upgrade from an installed version. All mailbox data used in this review was synthetic.
+
+## Behaviour
+
+| Area | Changes verified |
+| --- | --- |
+| Gmail sync and older mail | Charge body and metadata fetches at their respective costs. Limit the background allowance to 3,600 units per tick at long intervals. Preserve the previous page cursor after an error. Scroll through cached pages beyond 1,000 conversations. Find drafts beyond the first Gmail draft page. |
+| Mailbox actions | Commit optimistic label updates with their replay records. Keep pending labels while fetching bodies. Undo restores each selected conversation’s original labels. Permanent deletion waits for server confirmation and preserves messages outside the target bin. A disconnected IMAP login leaves operations queued. |
+| Reader and search | Late messages, labels and search results stay with their originating view. Archiving can return to the list. Keyboard focus is visible. The reader releases older prefetched conversations. |
+| Composer | Save and send wait for attachment reads and draft recipient details. Failed saves preserve edits through navigation, quit and update restart. Scheduling validates the time and the latest saved draft. Old Undo actions cannot cancel another delivery. Switching From inserts the new signature above a forwarded original. |
+| Invites, codes and AI | The native fixture exercises RSVP and code display. Future and out-of-range timestamps cannot surface fresh codes. AI replies and generated text stay with the originating conversation and composer. |
+| Accounts | New cache names distinguish addresses that used to collide. Existing caches reopen under their saved account. Demo accounts, settings and Keychain operations are isolated from the installed app. |
+
+## Preferences
+
+Notifications offers Automatic, 4, 8, 15 or 30 seconds for toasts. Automatic preserves four seconds for ordinary messages and eight for actions. The independent Undo send delay is Off, 3, 5, 10, 20 or 30 seconds, with a three-second default. Its countdown follows the scheduled delivery deadline. General controls whether moving an open email advances to the next one. Appearance makes sender-domain logo lookup opt-in.
+
+Settings order is **General → Accounts → Inbox → Appearance → Notifications → Composer → Scheduling → Keyboard shortcuts → Swipes → Accessibility → AI**. Reading controls lead General, sending leads Composer, and account removal and updates follow everyday controls in their sections.
+
+## Security
+
+The reader sanitises mail with DOMPurify and runs its packaged frame script in an opaque-origin sandbox. Quote and HTML signature previews disable scripts. The release CSP excludes the Vite WebSocket. Remote images require permission. Sender-controlled HTML attributes, RSVP states and configurable colours received additional validation. The main window has explicit Tauri command permissions. Database queries bind mail and search values as parameters.
+
+OAuth uses PKCE. Refresh tokens, IMAP passwords and provider keys use Keychain. IMAP validates TLS through the platform verifier. SMTP uses implicit TLS on port 465 and STARTTLS on the submission path. AI requests go directly to the selected provider and stop at redirects. Configured local-network AI endpoints still permit HTTP. The local SQLite mail cache relies on filesystem permissions and device encryption.
+
+Bun reported no vulnerabilities across 111 packages. The project-configured Cargo audit checked 612 dependencies and reported the unmaintained transitive crate `pin-utils` 0.1.1. Security verification here covered source, generated policy and fixture behaviour. The repository’s Google verification guide records the submission and assessment work separately.
+
+## Performance
+
+The median of five redraws with 1,000 unchanged fixture rows fell from **359 ms to 7 ms** on the Mac Mini. The native test also verifies that an unchanged row keeps its DOM node and that a changed subject appears on screen. A pending-operation index avoids scanning the journal per thread. Listing scheduled mail skips attachment payloads.
+
+An unbundled optimised native build with two in-memory accounts reached its first painted inbox **872, 386 and 398 ms** after process launch. The benchmark used a separate app identity and a measurement callback. The app process used **124–126 MiB** after the UI smoke checks, excluding WebKit helper processes. These measurements cover a fresh process on the same system with warm filesystem caches on repeat runs. Deep scrolling still grows the DOM, local search scans the cache, and the main JavaScript bundle remains about 670 kB before compression.
+
+## Verification and remaining limits
+
+- All six required checks ran before every commit. Final results were 96 Bun tests and 84 Rust tests passed. Two explicitly real-account IMAP tests were skipped. The frontend typecheck, Vite build, site build, formatting and Clippy passed.
+- Run `bun run test:demo` with port 1420 free for the reproducible native smoke test. It checks reading, composing, replying, archiving and undoing, settings, RSVP, one-time codes, demo isolation and large-list redraws.
+- Live Gmail sign-in and delivery, IMAP/SMTP provider interoperability, a configured AI provider, OS notification delivery and a signed updater installation were outside the fixture run. Google verification status was not independently confirmed.
+- IMAP initially retrieves the newest 200 messages per folder and searches cached mail. Send later needs Shift running and catches up at the next launch. SMTP delivery after a crash can be ambiguous. A populated multi-account cache and attachment-heavy long-running sessions still need release profiling.
