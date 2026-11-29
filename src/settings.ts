@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 export type SwipeAction = "none" | "archive" | "trash" | "unread" | "star" | "spam";
 
@@ -22,6 +23,8 @@ export const DEFAULTS = {
     afterRemove: "next" as "next" | "previous" | "list",
     confirmDelete: false,
     autoUpdate: false,
+    /** Written by the backend (`set_cloud_sync`), never saved from here. */
+    icloudSync: false,
   },
   appearance: {
     theme: "system" as "system" | "light" | "dark",
@@ -155,6 +158,14 @@ export async function loadSettings() {
   }
   listeners.forEach((fn) => fn("*"));
 }
+
+/** Settings that iCloud changed arrive whole: shown everywhere, but not saved again (that would echo them back). */
+export function applyRemoteSettings(payload: unknown) {
+  settings = merge(DEFAULTS, payload);
+  listeners.forEach((fn) => fn("*"));
+}
+
+void listen("settings-changed", (e) => applyRemoteSettings(e.payload)).catch(() => {});
 
 let saveTimer = 0;
 /** Sets a dotted path ("appearance.theme"), applies it immediately and saves shortly after. */
