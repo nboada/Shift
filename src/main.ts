@@ -1708,6 +1708,8 @@ $("#send-later").addEventListener("click", async () => {
 // wrote; in a reply it can also draft the reply, using what's typed so far as notes.
 
 async function aiWrite(run: () => Promise<string>, range: { from: number; to: number }) {
+  const owner = compose.state;
+  const original = editor.state.doc;
   const btn = $<HTMLButtonElement>("#ai-write");
   btn.disabled = true;
   btn.classList.add("busy");
@@ -1726,6 +1728,8 @@ async function aiWrite(run: () => Promise<string>, range: { from: number; to: nu
   writing(true);
   try {
     const text = await run();
+    if (compose.state !== owner) return;
+    if (editor.state.doc !== original) throw new Error("The draft changed. Try the rewrite again.");
     if (!text) throw new Error("The AI returned nothing");
     writing(false);
     editor.chain().focus().insertContentAt(range, textToHtml(text)).run();
@@ -1757,7 +1761,7 @@ $("#ai-write").addEventListener("click", () => {
   const rewrite = (instruction: string) => aiWrite(() => compose.aiRewrite(own.text, instruction), own);
   // Edits only once there's text to edit, rather than a list of greyed-out ones.
   const items: MenuItem[] = [
-    ...(state.context && mail.messages.length
+    ...(state.context
       ? [
           { id: "draft", label: own.text ? "Draft a reply from my notes" : "Draft a reply", icon: "message-reply" },
           ...(own.text ? ["-" as const] : []),

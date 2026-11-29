@@ -147,7 +147,7 @@ export function messageText(m: Pick<Message, "text" | "html">) {
     const full = body.textContent ?? "";
     for (const q of body.querySelectorAll(QUOTE_HTML)) {
       // The quote is that element and everything after it in its block (Outlook puts the header first).
-      for (let n = q.nextSibling; n; n = q.nextSibling) n.remove();
+      while (q.nextSibling) q.nextSibling.remove();
       q.remove();
     }
     text = body.textContent?.trim() ? body.textContent : full;
@@ -659,12 +659,14 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   }
 
   /** Asks the AI to draft a reply to the open conversation, from the user's `notes`. */
-  function aiReply(notes: string) {
+  async function aiReply(notes: string) {
     const s = state;
-    if (!s) return Promise.reject(new Error("No email is open"));
+    if (!s?.context) throw new Error("Open a reply first");
+    const messages = await mail.loadMessages(s.account, s.context.thread_id);
+    if (s !== state) throw new Error("The reply was closed");
     const name = accountSettings(s.account).name;
     // A draft already in the conversation isn't part of it yet: only what was sent and received.
-    const conversation = mail.messages
+    const conversation = messages
       .filter((m) => !m.draft)
       .slice(-8)
       .map((m) => `From: ${m.sender}\nDate: ${new Date(m.date).toLocaleString()}\n\n${messageText(m).slice(0, 4000)}`)

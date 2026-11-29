@@ -123,6 +123,7 @@ function fakeMail(over: Partial<MailCore> = {}) {
     mailbox: "INBOX",
     scheduledRows: new Map<string, Scheduled>(),
     defaultAccount: () => ME,
+    loadMessages: async () => over.messages ?? [],
     refresh: () => {},
     ...over,
   } as unknown as MailCore;
@@ -521,12 +522,15 @@ test("editing a scheduled email puts it back on its schedule when closed", async
 test("an AI reply gets each email's own words, not the quoted history under it", async () => {
   const quote = `On Mon, 23 Nov 2026 at 09:00, Ana <${ME}> wrote:\n> ${"Earlier text. ".repeat(400)}`;
   const latest = message({ id: "m2", text: `Here is our feedback on the wireframes.\n\n${quote}` });
-  const { backend, compose } = setup(fakeMail({ selected: "t1", messages: [message(), latest] }));
+  const { backend, compose, mail } = setup(fakeMail({ selected: "t1", messages: [message(), latest] }));
   await compose.reply("reply", latest);
+  mail.selected = "other";
+  mail.messages = [message({text:"Another account's conversation"})];
   await compose.aiReply("");
   const { conversation } = backend.of("ai_draft_reply")[0].args;
   expect(conversation).toContain("Here is our feedback on the wireframes.");
   expect(conversation).not.toContain("Earlier text.");
+  expect(conversation).not.toContain("Another account");
 });
 
 test("an email's own text stops where its quoted history starts, and one that's all quote keeps it", () => {

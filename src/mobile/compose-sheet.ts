@@ -386,12 +386,16 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
   }
 
   async function aiWrite(work: () => Promise<string>, range: { from: number; to: number }) {
+  const owner = compose.state;
+  const original = editor.state.doc;
     const b = $<HTMLButtonElement>("[data-act=ai]");
     b.disabled = true;
     b.classList.add("busy");
     status("Writing with AI…");
     try {
       const text = await work();
+      if (compose.state !== owner) return;
+      if (editor.state.doc !== original) throw new Error("The draft changed. Try the rewrite again.");
       if (!text) throw new Error("The AI returned nothing");
       editor.chain().focus().insertContentAt(range, textToHtml(text)).run();
       compose.touch();
@@ -410,7 +414,7 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
     const own = ownText(editor);
     const rewrite = (instruction: string) => aiWrite(() => compose.aiRewrite(own.text, instruction), own);
     const items: Item[] = [];
-    if (s.context && mail.messages.length)
+    if (s.context)
       items.push({
         label: own.text ? "Draft a reply from my notes" : "Draft a reply",
         icon: "message-reply",
