@@ -1,11 +1,14 @@
 import { iconClass } from "./icons";
+import { settings } from "./settings";
 
 export type ToastOptions = {
   /** One button next to the message (Undo, Restart), with its shortcut if it has one. It closes the toast before
    * running, and a thin line drains along the bottom while it's still on offer. */
   action?: { label: string; run: () => void; key?: string };
-  /** How long it stays up. Hovering pauses the countdown. */
+  /** How long it stays up (`toastMs` by default). Hovering pauses the countdown. */
   ms?: number;
+  /** A hard deadline (Undo send): the toast closes then, hovered or not, and its button stops working. */
+  expiresAt?: number;
   /** Picks the icon and its colour; `icon` overrides the icon. */
   kind?: "success" | "error" | "info";
   icon?: string;
@@ -32,10 +35,14 @@ function leave(el: HTMLElement) {
   );
 }
 
+/** `seconds`: Settings → Notifications → "Toast duration", 0 for automatic. Toasts without a button stay half as long. */
+export const toastMs = (withAction: boolean, seconds = settings.notifications.toastSeconds) =>
+  seconds ? (withAction ? seconds * 1000 : Math.max(4000, seconds * 500)) : withAction ? 8000 : 4000;
+
 /** The single toast at the bottom of the window. A new one replaces whatever is showing. */
 export function toast(
   msg: string,
-  { action, ms = action ? 8000 : 4000, kind = "info", icon = KIND_ICONS[kind] }: ToastOptions = {},
+  { action, ms = toastMs(!!action), expiresAt, kind = "info", icon = KIND_ICONS[kind] }: ToastOptions = {},
 ): Toast {
   current?.close();
 
@@ -54,7 +61,7 @@ export function toast(
     if (action.key) btn.append(Object.assign(document.createElement("kbd"), { textContent: action.key }));
     btn.onclick = () => {
       close();
-      action.run();
+      if (expiresAt === undefined || Date.now() < expiresAt) action.run();
     };
     el.append(btn);
   }
@@ -96,11 +103,16 @@ export function toast(
     leave(el);
     if (current === state) current = null;
   }
-  el.onpointerenter = () => {
-    clearTimeout(state.timer);
-    left = Math.max(0, deadline - Date.now());
-  };
-  el.onpointerleave = () => arm(left);
+  if (expiresAt !== undefined) {
+    ms = Math.max(0, expiresAt - Date.now());
+    el.classList.add("fixed-deadline");
+  } else {
+    el.onpointerenter = () => {
+      clearTimeout(state.timer);
+      left = Math.max(0, deadline - Date.now());
+    };
+    el.onpointerleave = () => arm(left);
+  }
 
   document.body.append(el);
   el.showPopover();

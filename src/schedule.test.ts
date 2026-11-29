@@ -18,3 +18,9 @@ test("next week from a Monday is the following Monday, and duplicates collapse",
   const friday = quickTimes(new Date(2026, 10, 27, 10, 0), s);
   expect(friday.map((t) => t.id)).toEqual(["later", "tomorrow", "nextWeek"]);
 });
+
+test("late in the evening, the later-today time says how far off it is instead", () => {
+  const label = (d: Date) => quickTimes(d, s).find((t) => t.id === "later")?.label;
+  expect(label(new Date(2026, 10, 25, 14, 30))).toBe("Later today");
+  expect(label(new Date(2026, 10, 29, 22, 50))).toBe("In 3 hours");
+});

@@ -14,12 +14,20 @@ export const DEFAULT_WRITING_RULES = `- Write in a natural, direct and specific 
 - Never invent facts, opinions, dates, prices or commitments I haven't mentioned.`;
 
 export const DEFAULTS = {
-  /** `autoUpdate`: install new versions in the background (updates.rs) instead of offering them. */
-  general: { syncSeconds: 30, markReadOnOpen: true, confirmDelete: false, autoUpdate: false },
+  /** `autoUpdate`: install new versions in the background (updates.rs) instead of offering them. `afterRemove`: what
+   * opens after archiving or deleting the open email. */
+  general: {
+    syncSeconds: 30,
+    markReadOnOpen: true,
+    afterRemove: "next" as "next" | "previous" | "list",
+    confirmDelete: false,
+    autoUpdate: false,
+  },
   appearance: {
     theme: "system" as "system" | "light" | "dark",
     density: "comfortable" as "comfortable" | "compact",
     showAvatars: true,
+    senderLogos: false,
     snippetLines: 2,
     layout: "split" as "split" | "wide",
     uniformEmailFont: true,
@@ -27,7 +35,7 @@ export const DEFAULTS = {
     emailTextSize: 14,
     loadRemoteImages: false,
   },
-  notifications: { enabled: true, sound: true, onlyPeople: false },
+  notifications: { enabled: true, sound: true, onlyPeople: false, toastSeconds: 0 },
   scheduling: { laterTodayHours: 3, morning: "09:00", weekendDay: "saturday", nextWeekDay: "monday" },
   inbox: {
     view: "smart" as "smart" | "list",
@@ -49,6 +57,8 @@ export const DEFAULTS = {
     defaultFrom: "",
     quoteOriginal: true,
     undoSendSeconds: 3,
+    /** Ask before sending without a subject, or with an attachment mentioned but none attached. */
+    checkBeforeSend: true,
   },
   accessibility: {
     zoom: 100,
@@ -103,7 +113,9 @@ export const ACCOUNT_COLORS = ["blue", "red", "orange", "purple", "green", "pink
 export const ACCOUNT_COLOR_ORDER = ["blue", "red", "orange", "purple", "green"];
 
 export function accountSettings(email: string): AccountSettings {
-  return { name: "", title: "", color: "blue", unified: true, ...settings.accounts[email] };
+  const own = settings.accounts[email];
+  const color = own?.color && ACCOUNT_COLORS.includes(own.color) ? own.color : "blue";
+  return { name: "", title: "", unified: true, ...own, color };
 }
 
 /** `list` in the user's order (`accountOrder`); accounts it doesn't mention keep their place after the rest. */

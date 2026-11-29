@@ -58,7 +58,7 @@ Spark-style single keys and Apple Mail's ⌘ shortcuts both work, and every acti
 | Search | `/`, `⌘F` |
 | Check for mail | `⌘R` |
 | Next / previous email | `J` `K`, `↓` `↑`, `→` `←` |
-| Select all (up to 100) | `⌘A` |
+| Select all (up to 250) | `⌘A` |
 | Select several | `⌘`-click, `⇧`-click |
 | Archive | `E`, `⌃⌘A` |
 | Delete | `⌫`, `Delete`, `#` |
@@ -99,14 +99,14 @@ Attach files with the paperclip or by dropping them on the composer (25 MB in to
 <details>
 <summary><b>Send later</b></summary>
 
-The clock next to Send schedules the email: Later today, Tomorrow morning, This weekend, Next week (set in Settings → Scheduling), or a date and time you pick. Gmail's API has no scheduled send, so the email is saved to Gmail Drafts and Shift sends it when it's due. Shift has to be open at that time; anything overdue goes out the next time it opens. The **Scheduled** mailbox lists what's waiting: click one to edit it (that cancels its schedule until you send or schedule it again), or right-click to send now or cancel.
+The clock next to Send schedules the email: Later today, Tomorrow morning, This weekend, Next week (set in Settings → Composer → Send later), or a date and time you pick. Gmail's API has no scheduled send, so the email is saved to Gmail Drafts and Shift sends it when it's due. Shift has to be open at that time; anything overdue goes out the next time it opens. The **Scheduled** mailbox lists what's waiting: click one to edit it (that cancels its schedule until you send or schedule it again), or right-click to send now or cancel.
 
 </details>
 
 <details>
 <summary><b>Settings</b></summary>
 
-Open with the gear in the sidebar or `⌘,`. Preferences are saved to `settings.json` in the app data folder; AI provider keys go to the macOS Keychain.
+Open with the gear in the sidebar or `⌘,`. Preferences are saved to `settings.json` in the app data folder; AI provider keys go to the macOS Keychain. Notifications controls how long in-app confirmations stay visible. Composer sets the Undo send delay separately, up to 30 seconds. In General, choose whether moving an open conversation opens the next one or returns to the list. Appearance can show sender initials or opt in to company logo lookups.
 
 </details>
 
@@ -124,7 +124,7 @@ Before public release, see `docs/google-verification.md`.
 
 ### Demo mode
 
-`bun run demo` opens two fake accounts held in memory, reset on every launch, with their own settings file. Nothing talks to Gmail: actions only change the local cache, search is local and Send is a no-op. Use it when working on the UI. Only one of `tauri dev` and `demo` can run at a time (both use port 1420).
+`bun run demo` opens two fake accounts held in memory, reset on every launch, with their own settings file. Nothing talks to Gmail: actions only change the local cache, search is local and Send is a no-op. Use it when working on the UI. Only one of `tauri dev` and `demo` can run at a time (both use port 1420). `bun run test:demo` drives the native fixture inbox with a separate app identity, checks key interactions, measures 1,000-row redraws and closes the app and server.
 
 ### Layout
 

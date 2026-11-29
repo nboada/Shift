@@ -264,7 +264,12 @@ pub async fn sign_in(
             continue;
         };
         let params = reqwest::Url::parse(&format!("http://localhost{path}"))?;
-        if !params.query_pairs().any(|(k, _)| k == "state") {
+        // Only the redirect carrying our own state ends the wait: anything else that finds the port can't cut sign-in
+        // short with a made-up one.
+        if !params
+            .query_pairs()
+            .any(|(k, v)| k == "state" && v == pkce.state)
+        {
             let _ = sock
                 .write_all(
                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

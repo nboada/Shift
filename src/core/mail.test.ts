@@ -374,11 +374,21 @@ test("a single-account scope keeps system mailboxes and leaves labels for the In
 test("delete forever goes to each account once and reports failures", async () => {
   const { core, backend, events } = setup();
   await core.loadThreads();
-  await core.deleteForever(core.threads.filter((t) => t.account === ANA));
+  expect(await core.deleteForever(core.threads.filter((t) => t.account === ANA))).toBe(true);
   expect(backend.mail.map((s) => s.id)).toEqual(["w1", "w2"]);
   backend.failing.add("delete_forever");
-  await core.deleteForever(core.threads.filter((t) => t.id === "w1"));
+  expect(await core.deleteForever(core.threads.filter((t) => t.id === "w1"))).toBe(false);
   expect(events).toContainEqual({ type: "error", message: "offline" });
+});
+
+test("rows being deleted for good stay off the list while the server works", async () => {
+  const { core, backend } = setup();
+  await core.loadThreads();
+  backend.delays.set("delete_forever undefined", 30);
+  const deleting = core.deleteForever(core.threads.filter((t) => t.id === "w1"));
+  await core.loadThreads();
+  expect(ids(core.threads)).not.toContain("w1");
+  await deleting;
 });
 
 // Label ids per account, as Gmail numbers them: the same name has a different id in each account.
@@ -448,4 +458,85 @@ test("a draft that's been sent counts as a change to the open conversation", asy
   backend.emit("mail-changed");
   await refreshed;
   expect(await core.openChanged()).toBe(true);
+});
+
+test("switching threads clears the previous reply context even when the new thread fails to load", async () => {
+  const { core, backend } = setup();
+  await core.loadThreads();
+  await core.openThread("t2");
+  expect(core.messages).toHaveLength(1);
+  backend.failing.add("thread");
+  const opening = core.openThread("w2");
+  expect(core.messages).toEqual([]);
+  await expect(opening).rejects.toBeDefined();
+  expect(core.messages).toEqual([]);
+});
+
+test("scrolling beyond 1000 cached conversations expands the local list before fetching remotely", async () => {
+  const row = { id: "t", labels: "INBOX", date: 0 } as Thread;
+  const limits: number[] = [];
+  const core = createMailCore(
+    async <T>(cmd: string, args?: Record<string, unknown>) => {
+      expect(cmd).toBe("threads");
+      const limit = Number(args?.limit);
+      limits.push(limit);
+      return Array.from({ length: Math.min(limit, 1050) }, (_, i) => ({ ...row, id: String(i) })) as T;
+    },
+    () => {},
+  );
+  await core.loadThreads();
+  await core.loadMore();
+  expect(limits).toEqual([1000, 2000]);
+  expect(core.threads.length).toBe(1050);
+});
+
+test("a slow label request from the last scope cannot replace the current counts", async () => {
+  const { core, backend, events } = setup();
+  backend.delays.set(`labels ${ANA}`, 30);
+  core.setScope([ANA]);
+  const first = core.loadLabels();
+  backend.delays.clear();
+  core.setScope([WORK]);
+  await core.loadLabels();
+  await first;
+  expect(events.filter((e) => e.type === "labels")).toHaveLength(1);
+  expect(backend.calls.filter((c) => c === "labels")).toHaveLength(4);
+});
+
+test("Undo of a move keeps a user label the thread already had", async () => {
+  const { core, backend } = setup([stored(ANA, "t", "Demo", 1, "INBOX", "Label_1")]);
+  await core.loadThreads();
+  await core.undoableAll(core.threads, ["Label_1"], ["INBOX"]);
+  await core.undo();
+  expect([...backend.mail[0].labels].sort()).toEqual(["INBOX", "Label_1"]);
+});
+
+test("the reader reuses recent bodies and releases older conversations", async () => {
+  const { core, backend } = setup(Array.from({ length: 9 }, (_, i) => stored(ANA, String(i), "Mail", 1)));
+  for (let i = 0; i < 8; i++) await core.loadMessages(ANA, String(i));
+  const first = core.loadMessages(ANA, "0");
+  await core.loadMessages(ANA, "8");
+  expect(core.loadMessages(ANA, "0")).toBe(first);
+  expect(backend.calls.filter((cmd) => cmd === "thread")).toHaveLength(9);
+  await core.loadMessages(ANA, "1");
+  expect(backend.calls.filter((cmd) => cmd === "thread")).toHaveLength(10);
+});
+
+test("undo doesn't take off a label the thread already had", async () => {
+  const { core, backend } = setup();
+  await core.loadThreads();
+  const t = core.threads.find((x) => x.id === "t1")!;
+  await core.undoable(t, ["INBOX", "STARRED"], []);
+  await core.undo();
+  expect(backend.mail.find((s) => s.id === "t1")!.labels.has("INBOX")).toBe(true);
+});
+
+test("undo puts a row back in search results, which a refresh doesn't reload", async () => {
+  const { core } = setup();
+  core.showResults("invoice", [(await core.loadThreads(), core.threads.find((x) => x.id === "t2")!)]);
+  const [t] = core.threads;
+  core.threads = [];
+  await core.undoable(t, [], ["INBOX"]);
+  await core.undo();
+  expect(ids(core.threads)).toEqual(["t2"]);
 });

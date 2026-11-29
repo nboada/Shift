@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { getSchema } from "@tiptap/core";
+import { type Editor, getSchema } from "@tiptap/core";
+import { swapSignature } from "./core/composer";
+import { accountSettings, settings } from "./settings";
 import { Node } from "@tiptap/pm/model";
 import { docToText, emailHtml, extensions, hasMessage, messageEnd, textToHtml } from "./compose";
 
@@ -92,4 +94,23 @@ test("a quoted email keeps its own HTML when sent, and quotes its text", () => {
   expect(raw).toBe(
     '<blockquote class="gmail_quote" style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex"><p>Hi & bye</p></blockquote>',
   );
+});
+
+test("switching From inserts a new signature above the forwarded original", () => {
+  const from = "blank@example.com";
+  const to = "signed@example.com";
+  settings.accounts[to] = { ...accountSettings(to), signature: { mode: "text", text: "Sam", html: "" } };
+  const opening = p(t("For your information"));
+  const content = doc(opening, p(t("---------- Forwarded message ----------")), { type: "quote" });
+  const insertions: [number, string][] = [];
+  const editor = {
+    state: { doc: content },
+    commands: { insertContentAt: (pos: number, html: string) => insertions.push([pos, html]) },
+  } as unknown as Editor;
+  try {
+    swapSignature(editor, from, to);
+    expect(insertions).toEqual([[content.firstChild!.nodeSize, "<p></p><p>-- </p><p>Sam</p>"]]);
+  } finally {
+    delete settings.accounts[to];
+  }
 });

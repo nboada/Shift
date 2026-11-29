@@ -4,7 +4,7 @@ import { initOnboarding, onboardingDue, startOnboarding } from "./onboarding";
 import { initCleanup, openCleanup } from "./cleanup";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { SEND, bindingsFrom, comboOf, formatCombo, keysFor } from "./keys";
 import {
   ACCOUNT_COLOR_ORDER,
@@ -20,12 +20,12 @@ import {
   signatureFor,
   stepZoom,
 } from "./settings";
-import { closeSettings, initSettings, openSettings, settingsOpen } from "./settings-ui";
+import { SETTINGS_SECTIONS, closeSettings, initSettings, openSettings, settingsOpen } from "./settings-ui";
 import { arrange } from "./sidebar";
 import { textToHtml } from "./compose";
 import { createEditor, foldReplyQuote } from "./editor";
 import { ask, askChoice, askOpen, askText, askTextAndColor } from "./dialog";
-import { initUpdates, updateOpen } from "./updates";
+import { initUpdates, offerRestart, updateOpen } from "./updates";
 import { addImapAccount } from "./imap-signin";
 import { Recipients } from "./recipients";
 import { rank } from "./palette-match";
@@ -35,7 +35,7 @@ import { Menu } from "@tauri-apps/api/menu";
 import AirDatepicker from "air-datepicker";
 import localeEnModule from "air-datepicker/locale/en";
 import { attachmentButton, fileIcon } from "./attachments";
-import { type Fields, type Label, type Message, type Thread, SECTIONS, SYSTEM, createMailCore } from "./core/mail";
+import { type Fields, type Message, type Thread, SECTIONS, SYSTEM, createMailCore } from "./core/mail";
 import { AI_EDITS, type ComposeState, createComposer, editorContent, ownText, swapSignature } from "./core/composer";
 import {
   type ReplyKind,
@@ -99,21 +99,8 @@ if (import.meta.env.DEV) {
 }
 
 /** The first key bound to an action, formatted for display ("⇧R"), if it has one. */
-const keyLabel = (action: string) => {
-  const k = keysFor(settings.shortcuts)[action]?.[0];
-  return k ? formatCombo(k) : undefined;
-};
-
-/** Unread Inbox mail across every account in the unified view, on the Dock icon, whichever account is on screen. */
-async function updateDockBadge() {
-  const count = settings.inbox.unreadBadge
-    ? ((await invoke<Label[]>("labels", { accounts: null })).find((l) => l.id === "INBOX")?.unread ?? 0)
-    : 0;
-  // The window plugin is desktop-only; iOS has no Dock badge to set.
-  await getCurrentWindow()
-    .setBadgeCount(count || undefined)
-    .catch(() => {});
-}
+let shortcutLabels: Record<string, string> = {};
+const keyLabel = (action: string) => shortcutLabels[action];
 
 /** An account's small round avatar: its initial in its colour. */
 const accountAvatar = (a: string) =>
@@ -132,7 +119,7 @@ function drawMailboxes() {
   const labels = mail.labels;
   labelColorCss(labels.map((l) => l.color ?? ""));
   const badge = settings.inbox.unreadBadge;
-  void updateDockBadge();
+
   const { order, hidden, expanded } = settings.sidebar;
   // With several accounts each folder can open into a row per account, like Spark: the folder row is every account
   // together, an account row narrows the folder to that account.
@@ -140,6 +127,10 @@ function drawMailboxes() {
   const only = scopedAccount();
   const unreadIn = (a: string, id: string) => mail.accountUnread.get(a)?.get(id) ?? 0;
   const inboxTotal = unifiedAccounts().reduce((n, a) => n + unreadIn(a, "INBOX"), 0);
+  if (!IS_IOS)
+    void getCurrentWindow()
+      .setBadgeCount(badge && inboxTotal ? inboxTotal : undefined)
+      .catch(() => {});
   const here = (id: string | null) => !mail.search && id === mail.mailbox;
   const current = (on: boolean) => (on ? ' class="active" aria-current="page"' : "");
   // One chevron, turned by CSS when its row is open, so toggling can rotate it.
@@ -257,7 +248,7 @@ function rowActions(t: Thread) {
 
 function threadRow(t: Thread) {
   const on = multiPicked() ? picked.has(t.id) : t.id === mail.selected;
-  return `<li data-id="${t.id}" role="option" aria-selected="${on}" aria-label="${esc(`${t.unread ? "Unread, " : ""}${displayName(t.sender)}, ${t.subject || "(no subject)"}`)}" class="${t.unread ? "unread" : ""} ${on ? "selected" : ""}">
+  return `<li data-id="${esc(t.id)}" role="option" aria-selected="${on}" aria-label="${esc(`${t.unread ? "Unread, " : ""}${displayName(t.sender)}, ${t.subject || "(no subject)"}`)}" class="${t.unread ? "unread" : ""} ${on ? "selected" : ""}">
         <span class="dot"></span>
         <span class="avatar-ring${multi() ? ` acct-${accountSettings(t.account).color}` : ""}" ${multi() ? `data-tip="${esc(accountName(t.account))}"` : ""}>${avatar(t.sender)}</span>
         <span class="from">${esc(displayName(t.sender) || "(no sender)")}${t.count > 1 ? `<em>${t.count}</em>` : ""}${t.starred ? '<i class="ti ti-pinned pin"></i>' : ""}</span>
@@ -315,12 +306,12 @@ threadList.after(ghostLayer);
  * on from there. A row that's gone fades and slides out where it was while the rows below close the gap. */
 function renderThreads() {
   const same = !reduceMotion() && listKey() === drawnFor;
-  const listTop = threadList.getBoundingClientRect().top;
+
   const before = same
     ? new Map(
         [...threadList.querySelectorAll<HTMLElement>(LIST_ROWS)].map((li) => [
           rowKey(li),
-          { li, rect: li.getBoundingClientRect(), top: li.getBoundingClientRect().top - listTop },
+          { li, rect: li.getBoundingClientRect() },
         ]),
       )
     : null;
@@ -341,7 +332,7 @@ function renderThreads() {
       );
       continue;
     }
-    const dy = (was.top - (li.getBoundingClientRect().top - listTop)) / scale;
+    const dy = (was.rect.top - li.getBoundingClientRect().top) / scale;
     if (Math.abs(dy) >= 1)
       li.animate(
         { transform: [`translateY(${dy}px)`, "none"] },
@@ -373,6 +364,39 @@ function renderThreads() {
   }
 }
 
+let previousRows = new Map<string, { html: string; el: HTMLElement }>();
+function paintRows(rows: [string, string][]) {
+  if (!previousRows.size) {
+    threadList.innerHTML = rows.map(([, html]) => html).join("");
+    rows.forEach(([key, html], i) => previousRows.set(key, { html, el: threadList.children[i] as HTMLElement }));
+    return;
+  }
+  const keys = new Set(rows.map(([key]) => key));
+  for (const [key, { el }] of previousRows) {
+    if (!keys.has(key)) {
+      el.remove();
+      previousRows.delete(key);
+    }
+  }
+  let cursor = threadList.firstElementChild;
+  const template = document.createElement("template");
+  for (const [key, html] of rows) {
+    let row = previousRows.get(key);
+    if (row?.html !== html) {
+      template.innerHTML = html;
+      const el = template.content.firstElementChild as HTMLElement;
+      if (row) {
+        if (cursor === row.el) cursor = el;
+        row.el.replaceWith(el);
+      }
+      row = { html, el };
+      previousRows.set(key, row);
+    }
+    if (row.el !== cursor) threadList.insertBefore(row.el, cursor);
+    cursor = row.el.nextElementSibling;
+  }
+}
+
 function drawThreads() {
   syncToolbar();
   $("#list-title").textContent = listTitle();
@@ -384,6 +408,7 @@ function drawThreads() {
   $("#view-btn").hidden = !!mail.search || mail.mailbox !== "INBOX";
   $("#cleanup-btn").hidden = !!mail.search || mail.mailbox !== "INBOX";
   if (!mail.threads.length) {
+    previousRows.clear();
     threadList.innerHTML = `<li class="empty">${mail.search ? "No results" : "No messages"}</li>`;
     return;
   }
@@ -395,27 +420,30 @@ function drawThreads() {
     0,
     Math.max(drawn, mail.threads.findIndex((t) => t.id === mail.selected) + PAGE / 2),
   );
-  if (!mail.smartInbox()) {
-    let last = "";
-    threadList.innerHTML = visible
-      .map((t) => {
-        const group =
-          mail.search || mail.mailbox === "SCHEDULED"
-            ? ""
-            : mail.pinnedFirst() && t.starred
-              ? PINNED_HEAD
-              : dateGroup(t.date);
-        const head = group !== last ? `<li class="section">${group}</li>` : "";
-        last = group;
-        return head + threadRow(t);
-      })
-      .join("");
-    return;
+  const rows: [string, string][] = [];
+  let last = "";
+  const ordered = mail.smartInbox()
+    ? SECTIONS.flatMap(([key]) => visible.filter((t) => mail.sectionOf(t) === key))
+    : visible;
+  for (const t of ordered) {
+    const group = mail.smartInbox()
+      ? mail.sectionOf(t)
+      : mail.search || mail.mailbox === "SCHEDULED"
+        ? ""
+        : mail.pinnedFirst() && t.starred
+          ? PINNED_HEAD
+          : dateGroup(t.date);
+    if (group !== last) {
+      const section = mail.smartInbox() && SECTIONS.find(([key]) => key === group);
+      rows.push([
+        `section:${group}`,
+        `<li class="section">${section ? iconHtml(section[2]) + section[1] : group}</li>`,
+      ]);
+      last = group;
+    }
+    rows.push([JSON.stringify([t.account, t.id]), threadRow(t)]);
   }
-  threadList.innerHTML = SECTIONS.map(([key, title, icon]) => {
-    const rows = visible.filter((t) => mail.sectionOf(t) === key);
-    return rows.length ? `<li class="section">${iconHtml(icon)}${title}</li>${rows.map(threadRow).join("")}` : "";
-  }).join("");
+  paintRows(rows);
 }
 
 const searchingTitle = (q: string) => `Searching ${inMail() === "in Gmail" ? "Gmail" : "your mail"} for “${q}”…`;
@@ -442,20 +470,25 @@ function scrollToLatest() {
 
 async function openThread(id: string) {
   $("#link-status").hidden = true;
-  if (mail.mailbox === "SCHEDULED") return editScheduled(id);
-  if (mail.mailbox === "DRAFT" && (await openDraft(id))) return;
+  if (mail.mailbox === "SCHEDULED") {
+    await editScheduled(id);
+    return false;
+  }
+  if (mail.mailbox === "DRAFT" && (await openDraft(id))) return false;
   picked.clear();
   pickAnchor = id;
   delete app.dataset.picked;
   if (compose.state?.inline) void compose.close();
   app.dataset.open = "";
+  if (id !== mail.selected) reader.replaceChildren();
   const opening = mail.openThread(id, show);
   setView("reader");
   const thread = mail.threads.find((t) => t.id === id);
   try {
-    await opening;
+    return await opening;
   } catch (e) {
     reader.innerHTML = `<div class="placeholder">${esc(String(e))}</div>`;
+    return false;
   }
   function show() {
     reader.innerHTML = `<div class="reader-head"><h1>${esc(mail.messages[0]?.subject || thread?.subject || "(no subject)")}</h1></div>`;
@@ -612,6 +645,15 @@ function clearReader() {
 }
 
 function undo() {
+  if (compose.undoSend()) return;
+  // The open "Archived 3 emails" toast covers all three moves, as its Undo button does.
+  if (lastMove?.toast.open && lastMove.actions > 1) {
+    const { actions } = lastMove;
+    lastMove.toast.close();
+    lastMove = null;
+    for (let i = 0; i < actions; i++) mail.undo();
+    return void toast("Undone", { kind: "success" });
+  }
   const undone = mail.undo();
   if (!undone) return toast("Nothing to undo");
   toast("Undone", { kind: "success" });
@@ -688,7 +730,14 @@ function removeAndAdvance(id: string) {
   const i = mail.threads.findIndex((t) => t.id === id);
   mail.threads = mail.threads.filter((t) => t.id !== id);
   if (id !== mail.selected) return renderThreads();
-  const next = mail.threads[Math.min(i, mail.threads.length - 1)];
+  const after = settings.general.afterRemove;
+  // Past either end, the neighbour on the other side.
+  const next =
+    after === "list"
+      ? undefined
+      : after === "previous"
+        ? (mail.threads[i - 1] ?? mail.threads[i])
+        : mail.threads[Math.min(i, mail.threads.length - 1)];
   if (next && app.dataset.view !== "list") openThread(next.id);
   else {
     clearReader();
@@ -705,16 +754,20 @@ function act(action: string, id = mail.selected) {
   if (mail.mailbox === "SCHEDULED") return scheduledAction(action, t.id);
   // Replies need the thread's messages, so open it first.
   if (["reply", "replyAll", "forward", "aiReply"].includes(action) && t.id !== mail.selected) {
-    openThread(t.id).then(() => act(action, t.id));
+    openThread(t.id).then((opened) => {
+      if (opened && mail.selected === t.id) act(action, t.id);
+    });
     return;
   }
   switch (action) {
     case "archive":
+      // Archiving takes an email out of the Inbox; elsewhere there's nothing to take it out of.
+      if (!t.labels.split(" ").includes("INBOX")) return void toast("Only emails in the Inbox can be archived");
       removeAndAdvance(t.id);
       confirmMove([], 1);
       return mail.undoable(t, [], ["INBOX"]);
     case "trash":
-      if (mail.mailbox === "TRASH") return void deleteForever([t]);
+      if (mail.mailbox === "TRASH" && !mail.search) return void deleteForever([t]);
       if (mail.mailbox === "DRAFT") return void discardDrafts([t]);
       if (settings.general.confirmDelete) {
         ask({
@@ -722,7 +775,7 @@ function act(action: string, id = mail.selected) {
           message: `“${t.subject || "(no subject)"}” will move to Trash.`,
           confirm: "Delete",
           danger: true,
-        }).then((yes) => yes && act("trashNow", t.id));
+        }).then((yes) => void (yes && act("trashNow", t.id)));
         return;
       }
       return act("trashNow", t.id);
@@ -750,7 +803,9 @@ function act(action: string, id = mail.selected) {
     case "forward":
       return reply("forward");
     case "aiReply":
-      return reply(settings.composer.defaultReply === "all" ? "all" : "reply")?.then(aiDraftReply);
+      return reply(settings.composer.defaultReply === "all" ? "all" : "reply")?.then((opened) => {
+        if (opened && compose.state === opened) return aiDraftReply();
+      });
     case "move":
       return openMenu("move", t);
     case "label":
@@ -770,9 +825,12 @@ function pick(id: string, range: boolean) {
   const anchor = pickAnchor ?? mail.selected;
   const ids = mail.threads.map((t) => t.id);
   const [a, b] = [anchor ? ids.indexOf(anchor) : -1, ids.indexOf(id)];
-  if (range && a >= 0)
-    ids.slice(Math.min(a, b), Math.max(a, b) + 1).forEach((x) => picked.size < PICK_MAX && picked.add(x));
-  else if (!picked.has(id) && picked.size >= PICK_MAX) return toast(`You can select up to ${PICK_MAX} emails at once`);
+  if (range && a >= 0) {
+    const span = ids.slice(Math.min(a, b), Math.max(a, b) + 1);
+    span.forEach((x) => picked.size < PICK_MAX && picked.add(x));
+    if (span.some((x) => !picked.has(x))) toast(`You can select up to ${PICK_MAX} emails at once`);
+  } else if (!picked.has(id) && picked.size >= PICK_MAX)
+    return toast(`You can select up to ${PICK_MAX} emails at once`);
   else {
     if (picked.has(id)) picked.delete(id);
     else picked.add(id);
@@ -849,23 +907,34 @@ function actOnPicked(action: string) {
   const list = mail.threads.filter((t) => picked.has(t.id));
   if (!list.length || mail.mailbox === "SCHEDULED") return;
   const n = `${list.length} ${list.length === 1 ? "email" : "emails"}`;
-  const leave = (add: string[], remove: string[], trash = false) => {
-    mail.threads = mail.threads.filter((t) => !picked.has(t.id));
+  const leave = (add: string[], remove: string[], trash = false, moved = list) => {
+    const gone = new Set(moved.map((t) => t.id));
+    // Like one email: what was below the selection (or above, or nothing) opens next.
+    const first = mail.threads.findIndex((t) => gone.has(t.id));
+    const rest = mail.threads.filter((t) => !gone.has(t.id));
+    const after = settings.general.afterRemove;
+    const next = after === "list" ? undefined : after === "previous" ? rest[first - 1] : rest[first];
+    mail.threads = rest;
     picked.clear();
     delete app.dataset.picked;
     clearReader();
-    setView("list");
+    if (next) openThread(next.id);
+    else setView("list");
     renderThreads();
-    confirmMove(add, list.length);
-    void mail.undoableAll(list, add, remove, trash);
+    confirmMove(add, moved.length);
+    void mail.undoableAll(moved, add, remove, trash);
   };
   switch (action) {
-    case "archive":
-      return leave([], ["INBOX"]);
+    case "archive": {
+      const inInbox = list.filter((t) => t.labels.split(" ").includes("INBOX"));
+      if (!inInbox.length) return void toast("Only emails in the Inbox can be archived");
+      return leave([], ["INBOX"], false, inInbox);
+    }
     case "spam":
-      return leave(["SPAM"], ["INBOX", "TRASH"]);
+      // Inside Spam, Spam means Not spam, as it does for one email.
+      return mail.mailbox === "SPAM" ? leave(["INBOX"], ["SPAM"]) : leave(["SPAM"], ["INBOX", "TRASH"]);
     case "trash":
-      if (mail.mailbox === "TRASH") return void deleteForever(list);
+      if (mail.mailbox === "TRASH" && !mail.search) return void deleteForever(list);
       if (mail.mailbox === "DRAFT") return void discardDrafts(list);
       if (settings.general.confirmDelete) {
         void ask({ title: `Delete ${n}?`, message: "They will move to Trash.", confirm: "Delete", danger: true }).then(
@@ -1586,6 +1655,7 @@ const compose = createComposer(mail, {
   },
   quote: quoted,
   toast,
+  confirm: (title, message, yes) => ask({ title, message, confirm: yes }),
   where: inMail,
 });
 
@@ -1596,6 +1666,13 @@ function reply(kind: ReplyKind, last?: Message) {
 composeForm.addEventListener("submit", (e) => {
   e.preventDefault();
   void compose.send();
+});
+// Return in a field would submit the form, and send a half-written email: in Subject it moves to the body instead.
+// ⌘↩ still sends.
+composeForm.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || e.metaKey || e.ctrlKey || !(e.target instanceof HTMLInputElement)) return;
+  e.preventDefault();
+  if (e.target === subjectInput) editor.commands.focus("start");
 });
 
 // ---- Send later: the clock next to Send, and the Scheduled view.
@@ -1651,6 +1728,13 @@ function openLater(at: Date) {
 }
 const closeLater = () => (laterPanel.hidden = true);
 laterTime.addEventListener("input", updateLater);
+// In the Mac's own clock (9 am or 9:00), like the time field beside them; short, so they fit next to it.
+const chipTime = new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
+laterPanel.querySelectorAll<HTMLElement>("[data-time]").forEach((b) => {
+  const [h, m] = b.dataset.time!.split(":").map(Number);
+  const text = chipTime.format(new Date(2000, 0, 1, h, m));
+  b.textContent = chipTime.resolvedOptions().hour12 ? text.replace(":00", "") : text;
+});
 laterPanel.querySelectorAll<HTMLElement>("[data-time]").forEach((b) =>
   b.addEventListener("click", () => {
     laterTime.value = b.dataset.time!;
@@ -1687,7 +1771,8 @@ $("#send-later").addEventListener("click", async () => {
       ...times.map((t) => ({ text: `${t.label}  ·  ${formatWhen(t.at)}`, action: () => scheduleSend(t.at) })),
       { item: "Separator" as const },
       {
-        text: "Pick Date & Time…",
+        // Native menus read a single & as a mnemonic marker and drop it.
+        text: "Pick Date && Time…",
         action: () => openLater(times.find((t) => t.id === "tomorrow")!.at),
       },
       { item: "Separator" as const },
@@ -1701,6 +1786,8 @@ $("#send-later").addEventListener("click", async () => {
 // wrote; in a reply it can also draft the reply, using what's typed so far as notes.
 
 async function aiWrite(run: () => Promise<string>, range: { from: number; to: number }) {
+  const owner = compose.state;
+  const original = editor.state.doc;
   const btn = $<HTMLButtonElement>("#ai-write");
   btn.disabled = true;
   btn.classList.add("busy");
@@ -1719,6 +1806,8 @@ async function aiWrite(run: () => Promise<string>, range: { from: number; to: nu
   writing(true);
   try {
     const text = await run();
+    if (compose.state !== owner) return;
+    if (editor.state.doc !== original) throw new Error("The draft changed. Try the rewrite again.");
     if (!text) throw new Error("The AI returned nothing");
     writing(false);
     editor.chain().focus().insertContentAt(range, textToHtml(text)).run();
@@ -1750,7 +1839,7 @@ $("#ai-write").addEventListener("click", () => {
   const rewrite = (instruction: string) => aiWrite(() => compose.aiRewrite(own.text, instruction), own);
   // Edits only once there's text to edit, rather than a list of greyed-out ones.
   const items: MenuItem[] = [
-    ...(state.context && mail.messages.length
+    ...(state.context
       ? [
           { id: "draft", label: own.text ? "Draft a reply from my notes" : "Draft a reply", icon: "message-reply" },
           ...(own.text ? ["-" as const] : []),
@@ -1970,14 +2059,19 @@ for (const grip of composer.querySelectorAll<HTMLElement>(".resize-edge")) {
 
 /** Escape: closes an empty composer, otherwise asks whether to keep the draft. A second Escape discards it. */
 async function escapeComposer() {
+  if (!laterPanel.hidden) return closeLater();
   if (!compose.hasContent()) return compose.close();
   if (askOpen()) return;
+  // A draft reopened from Drafts or Scheduled is already kept: a second Esc mustn't delete it without asking.
+  const saved = !!(compose.state?.thread || compose.state?.resumeAt);
   const choice = await askChoice({
     title: "Close this email?",
-    message: "Save it to Drafts to finish later, or press Esc again to discard it.",
+    message: saved
+      ? "Keep it in Drafts to finish later, or discard it."
+      : "Save it to Drafts to finish later, or press Esc again to discard it.",
     confirm: "Save draft",
     alt: "Discard",
-    escapeIsAlt: true,
+    escapeIsAlt: !saved,
   });
   if (choice === "ok") return compose.close();
   if (choice === "alt") return compose.close(true);
@@ -2047,6 +2141,9 @@ function showMailbox(id: string | null, account: string | null) {
 }
 
 function openMailbox(id: string | null) {
+  clearTimeout(liveTimer);
+  liveSeq++;
+  closeSuggest();
   // An account row's folder stays open, so the selected row stays in view.
   if (multi() && scopedAccount() && SYSTEM.some(([s]) => s === id) && settings.sidebar.expanded[0] !== boxKey(id))
     setSetting("sidebar.expanded", [boxKey(id)]);
@@ -2203,8 +2300,7 @@ function pickSuggestion(form: HTMLFormElement, i: number) {
   form.requestSubmit();
 }
 
-async function runLive(form: HTMLFormElement, value: string) {
-  const seq = ++liveSeq;
+async function runLive(form: HTMLFormElement, value: string, seq: number) {
   const [rows, senders] = await Promise.all([
     invoke<Thread[]>("search_local", { query: value, accounts: mail.scope }),
     invoke<string[]>("suggest_senders", { query: value, accounts: mail.scope }),
@@ -2219,11 +2315,11 @@ async function runLive(form: HTMLFormElement, value: string) {
 searchInputs.forEach((input) => {
   const form = input.closest("form")!;
   input.addEventListener("input", () => {
+    const seq = ++liveSeq;
     clearTimeout(liveTimer);
     searchInputs.forEach((i) => i !== input && (i.value = input.value));
     const value = input.value.trim();
     if (!value) {
-      liveSeq++;
       closeSuggest();
       if (mail.search !== null) {
         mail.search = null;
@@ -2232,7 +2328,7 @@ searchInputs.forEach((input) => {
       }
       return;
     }
-    liveTimer = window.setTimeout(() => runLive(form, value), 60);
+    liveTimer = window.setTimeout(() => runLive(form, value, seq), 60);
   });
   input.addEventListener("keydown", (e) => {
     if (!suggestions.length) return;
@@ -2259,17 +2355,19 @@ document.querySelectorAll<HTMLFormElement>(".search").forEach((form) =>
     searchInputs.forEach((i) => i !== input && (i.value = input.value));
     const value = input.value.trim();
     clearTimeout(liveTimer);
-    liveSeq++;
+    const seq = ++liveSeq;
     closeSuggest();
     if (!value) return;
     mail.search = value;
     clearReader();
     try {
-      mail.threads = await invoke<Thread[]>("search_local", { query: value, accounts: mail.scope });
-      renderThreads();
+      const rows = await invoke<Thread[]>("search_local", { query: value, accounts: mail.scope });
+      if (seq !== liveSeq) return;
+      mail.showResults(value, rows);
       $("#list-title").textContent = searchingTitle(value);
       await mail.loadThreads();
     } catch (err) {
+      if (seq !== liveSeq) return;
       // Offline or Gmail error: keep the results already showing (this Mac's, and any account that answered).
       renderThreads();
       toast(`Some results may be missing: ${err}`);
@@ -2408,17 +2506,7 @@ function paletteCommands(): Command[] {
       (l): Command => ({ label: `Go to ${l.name}`, icon: "tag", group: "Go to", run: () => openMailbox(l.id) }),
     ),
   ];
-  const sections: [string, string, string][] = [
-    ["general", "General", "gear-six"],
-    ["appearance", "Appearance", "palette"],
-    ["accounts", "Accounts", "user-circle"],
-    ["ai", "AI", "message-ai"],
-    ["inbox", "Inbox", "tray"],
-    ["composer", "Composer", "pencil-simple-line"],
-    ["accessibility", "Accessibility", "text-aa"],
-    ["swipes", "Swipes", "hand-swipe-left"],
-    ["shortcuts", "Keyboard shortcuts", "keyboard"],
-  ];
+  const sections = SETTINGS_SECTIONS;
   return [
     ...email,
     {
@@ -2760,6 +2848,7 @@ function updateShortcutTips() {
 
 onSettingsChange((path) => {
   applyVisualSettings();
+  if (!app.hidden && (path === "appearance.senderLogos" || path === "appearance.showAvatars")) renderThreads();
   // The open email is drawn again in its new text size or font.
   if (
     (path === "appearance.emailTextSize" || path === "appearance.uniformEmailFont") &&
@@ -2772,9 +2861,17 @@ onSettingsChange((path) => {
   if (mail.accounts.length && (path === "*" || path === "accountOrder")) mail.setAccounts(mail.accounts);
   // Account names, colours and order show in the sidebar.
   if (mail.accounts.length && (path === "*" || path.startsWith("account"))) drawMailboxes();
-  bindings = bindingsFrom(settings.shortcuts);
+  if (path === "*" || path === "shortcuts") {
+    bindings = bindingsFrom(settings.shortcuts);
+    shortcutLabels = Object.fromEntries(
+      Object.entries(keysFor(settings.shortcuts)).map(([action, keys]) => [
+        action,
+        keys[0] ? formatCombo(keys[0]) : "",
+      ]),
+    );
+    updateShortcutTips();
+  }
   renderViewButton();
-  updateShortcutTips();
   if (!app.hidden && (path === "*" || path.startsWith("inbox.") || path === "accounts")) mail.refresh();
   // Opening or closing a folder's account rows happens in place (toggleFolder), so it needs no redraw.
   else if (!app.hidden && path.startsWith("sidebar.") && path !== "sidebar.expanded") void mail.loadLabels();
@@ -2883,16 +2980,34 @@ const saveBeforeQuit = async () => {
   await compose.flush();
 };
 onSaveError((err) => toast(`Couldn't save your settings: ${err}`, { kind: "error" }));
-// ⌘Q: the backend waits (up to 5 s) for this before quitting.
-listen("before-quit", () => void saveBeforeQuit().finally(() => invoke("quit_now")));
+listen("before-quit", async () => {
+  await emit("quit-save-started");
+  try {
+    await saveBeforeQuit();
+    await invoke("quit_now");
+  } catch (e) {
+    await getCurrentWindow().show();
+    await getCurrentWindow().setFocus();
+    // Asked rather than refused outright, so an offline draft can't keep Shift (or a logout) from quitting forever.
+    const quit = await ask({
+      title: "Quit without saving?",
+      message: `${String(e)} Quitting now loses the changes since the last save.`,
+      confirm: "Quit anyway",
+      danger: true,
+    });
+    if (quit) await invoke("quit_now");
+  }
+});
 initUpdates(saveBeforeQuit);
 // With Settings → General → "Install updates automatically", the release is already in place: only restart.
-listen<string>("update-ready", (e) =>
-  toast(`Shift ${e.payload} is ready`, {
-    ms: 10 * 60_000,
-    action: { label: "Restart", run: () => void saveBeforeQuit().finally(() => invoke("restart_app")) },
-  }),
-);
+listen<string>("update-ready", (e) => {
+  const restart = () =>
+    void saveBeforeQuit()
+      .then(() => invoke("restart_app"))
+      .catch((e) => toast(String(e), { kind: "error" }));
+  offerRestart(e.payload, restart);
+  toast(`Shift ${e.payload} is ready`, { ms: 10 * 60_000, action: { label: "Restart", run: restart } });
+});
 
 loadSettings()
   .then(mail.loadStatus)

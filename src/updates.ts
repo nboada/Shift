@@ -21,6 +21,7 @@ const cancel = dialog.querySelector<HTMLButtonElement>("[data-cancel]")!;
 
 let waiting: Available | null = null;
 let downloading = false;
+let installed: string | null = null;
 /** The release the launch dialog was shown for, so the launch check and `pending_update` don't both open it. */
 let offered: string | null = null;
 let beforeRestart: () => Promise<void> = async () => {};
@@ -52,6 +53,15 @@ function offer(a: Available) {
   button.setAttribute("aria-label", button.dataset.tip);
 }
 
+let restartInto: (() => void) | null = null;
+/** An update installed in the background: the sidebar icon restarts into it, so it isn't lost with its toast. */
+export function offerRestart(version: string, restart: () => void) {
+  restartInto = restart;
+  button.hidden = false;
+  button.dataset.tip = `Restart to finish updating to Shift ${version}`;
+  button.setAttribute("aria-label", button.dataset.tip);
+}
+
 /** The dialog in its first state: what's new, Later and Update. */
 export function openUpdate(a: Available | null = waiting) {
   if (!a) return;
@@ -64,14 +74,14 @@ export function openUpdate(a: Available | null = waiting) {
   error.hidden = true;
   later.hidden = go.hidden = false;
   cancel.hidden = true;
-  go.textContent = "Update and restart";
+  go.textContent = installed === a.version ? "Restart Shift" : "Update and restart";
   go.disabled = false;
   if (!dialog.open) dialog.showModal();
   go.focus();
 }
 
 async function install() {
-  if (!waiting) return;
+  if (!waiting || downloading) return;
   downloading = true;
   title.textContent = `Updating to Shift ${waiting.version}`;
   sub.textContent = "Shift restarts when it's done";
@@ -84,16 +94,19 @@ async function install() {
   cancel.hidden = false;
   cancel.disabled = false;
   try {
-    await invoke("install_update");
+    if (installed !== waiting.version) {
+      await invoke("install_update");
+      installed = waiting.version;
+    }
     bar.style.width = "100%";
     status.textContent = "Restarting…";
     cancel.disabled = true;
-    await beforeRestart().catch(() => {});
+    await beforeRestart();
     await invoke("restart_app");
   } catch (e) {
     if (String(e) === "cancelled") return void dialog.close();
     openUpdate();
-    error.textContent = `Couldn't update: ${e}`;
+    error.textContent = installed === waiting.version ? `Shift is updated. ${e}` : `Couldn't update: ${e}`;
     error.hidden = false;
     go.textContent = "Try again";
   } finally {
@@ -130,7 +143,7 @@ export function initUpdates(save: () => Promise<void>) {
   void invoke<Available | null>("pending_update")
     .then((a) => a && announce(a))
     .catch(() => {});
-  button.addEventListener("click", () => openUpdate());
+  button.addEventListener("click", () => (restartInto ? restartInto() : openUpdate()));
   later.addEventListener("click", () => dialog.close());
   go.addEventListener("click", () => void install());
   cancel.addEventListener("click", () => {

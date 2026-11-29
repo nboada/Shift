@@ -17,7 +17,7 @@ Contents:
 
 ### Short version (for the "How will the scopes be used?" field)
 
-> Shift is a desktop email client for macOS. Users read, search, compose, send, schedule, label, archive, trash and permanently delete their Gmail mail in Shift's own interface. Shift requests https://mail.google.com/ because it is a full email client, and because its "Empty Trash" and "Empty Spam" commands permanently delete mail with users.messages.batchDelete, which accepts only https://mail.google.com/. gmail.modify cannot permanently delete mail, gmail.readonly cannot change or send mail, and gmail.send cannot read it. Shift has no servers: mail is fetched from the Gmail API straight to the user's Mac, cached in a local database on that Mac, and refresh tokens are stored in the macOS Keychain. No Google user data is sent to TALKK or any third party, no person at TALKK can read it, and Shift has no analytics or telemetry.
+> Shift is a desktop email client for macOS. Users read, search, compose, send, schedule, label, archive, trash and permanently delete their Gmail mail in Shift's own interface. Shift requests https://mail.google.com/ because it is a full email client, and because its "Empty Trash" and "Empty Spam" commands permanently delete mail with users.messages.batchDelete, which accepts only https://mail.google.com/. gmail.modify cannot permanently delete mail, gmail.readonly cannot change or send mail, and gmail.send cannot read it. Shift has no servers: mail is fetched from the Gmail API straight to the user's Mac, cached in a local database on that Mac, and refresh tokens are stored in the macOS Keychain. Users can configure an AI provider to receive the text of a rewrite, a conversation for drafting a reply, or sender, subject and preview for Inbox sorting. Optional company logos send the sender’s domain to Google’s icon service. TALKK operates no mail backend.
 
 ### Feature by feature
 
@@ -38,7 +38,7 @@ All calls go from the user's Mac directly to `https://gmail.googleapis.com/gmail
 | 11 | Right-click a label: **Rename…**, **Colour**, **Delete label** | Renames or recolours a user label, or deletes it, in Gmail and then in the cache. | `users.labels.patch`, `users.labels.delete` | `gmail.rs:456` `patch_label`, `:462` `delete_label`; `lib.rs:690` `edit_label` |
 | 12 | **Empty Trash** / **Empty Spam** (button above the list, or right-click Trash/Spam), after a confirmation that says the mail "is deleted for good, in Gmail too" | Lists every message in Trash or Spam and permanently deletes them. This is the one feature that needs the full scope. | `users.messages.list`, `users.messages.batchDelete` | `gmail.rs:444` `batch_delete`; `lib.rs:639` `empty_mailbox`; confirmation `src/main.ts:802` |
 
-**Label creation is not in the code.** The brief listed "label create", but there is no call to `users.labels.create` in `src-tauri/` and no "New label" item in `src/main.ts` as of this commit. Either leave it out of the submission, or add the feature and a row here (it would use `users.labels.create`) before recording the video. Don't describe features the app doesn't have: Google rejects scope requests based on "future enhancements".
+The **New label** action uses `users.labels.create` and can apply the new label to the selected conversation.
 
 ### Why narrower scopes are not enough
 
@@ -52,10 +52,10 @@ All calls go from the user's Mac directly to `https://gmail.googleapis.com/gmail
 
 Permanently emptying Trash and Spam is a standard feature of desktop mail clients (Apple Mail, Outlook, Spark) and users expect it from one. Without it, mail the user deleted stays in their Google storage for 30 days and counts against their quota.
 
-### Data stays on the device
+### Storage and optional transfers
 
-- No TALKK servers. The app talks only to `accounts.google.com`, `oauth2.googleapis.com` and `gmail.googleapis.com`. There is no backend, no proxy and no relay.
-- Mail is cached in one SQLite file per account in the app's data folder on the Mac (`accounts/<email>.sqlite3`).
+- Shift contacts Google directly for authentication and Gmail. The privacy policy describes optional AI, logo lookups and remote images.
+- Mail is cached in one SQLite file per account in the app's data folder on the Mac (`accounts/*.sqlite3`).
 - Refresh tokens are stored in the macOS Keychain, one item per account (`auth.rs:48` `keychain`). Access tokens are held in memory only.
 - No analytics, crash reporting or telemetry: none of these SDKs is in `src-tauri/Cargo.toml` or `package.json`.
 - **Sign out** deletes that account's database and its Keychain item (`lib.rs:491`).
@@ -96,7 +96,7 @@ Google's requirements for the video: show the whole OAuth grant flow in English,
 | 15. Mark all as read (feature 10) | Right-click a mailbox with unread mail → **Mark all as read**. | "Mark all as read updates every message in that mailbox in one Gmail request." |
 | 16. Label management (feature 11) | Right-click a user label in the sidebar → **Rename…**, then **Colour**, then **Delete label**. Show each in Gmail web's label list. | "Labels can be renamed, recoloured and deleted, and Gmail is updated." |
 | 17. Empty Trash / Spam (feature 12) | Open **Trash**, click **Empty Trash**; show the confirmation "Empty Trash? Everything in Trash is deleted for good, in Gmail too. This can't be undone." and confirm. Show Trash empty in Gmail web. Repeat for **Empty Spam** if there's spam. | "Empty Trash and Empty Spam permanently delete mail with Gmail's batch delete, after a confirmation. This is the feature that needs full Gmail access: the narrower gmail.modify scope cannot permanently delete mail." |
-| 18. Data stays local, sign out | Open Settings (⌘,) → Accounts and sign out of the account; show the confirmation. Optionally show myaccount.google.com/permissions where access can be removed. | "All mail stays on this Mac. Signing out deletes the account's local mail and its token from the Keychain. Access can also be removed in the Google Account settings." |
+| 18. Data stays local, sign out | Open Settings (⌘,) → Accounts and sign out of the account; show the confirmation. Optionally show myaccount.google.com/permissions where access can be removed. | "Shift caches mail on this Mac. Optional AI features send the input for that task to the configured provider. Signing out deletes the account's local mail and its token from the Keychain. Access can also be removed in the Google Account settings." |
 
 Keep the order of shots 6–17 the same as the table in section 1, so a reviewer can match each feature to its justification.
 
@@ -108,11 +108,11 @@ Keep the order of shots 6–17 the same as the table in section 1, so a reviewer
 
 Google's documents disagree a little, so plan for it but ask:
 
-- The developer guide says: "If you store or transmit restricted scope data on servers, then you need to complete a security assessment", and "Every app that requests access to Google users' restricted data and has the ability to access data from or through a third-party server must go through a security assessment". Shift has no server, so on this wording it may be exempt.
+- The developer guide says: "If you store or transmit restricted scope data on servers, then you need to complete a security assessment", and "Every app that requests access to Google users' restricted data and has the ability to access data from or through a third-party server must go through a security assessment". Include the configured provider’s role in the assessment description.
 - The Help Center's Security Assessment page says apps requesting restricted scopes "must undergo an annual security assessment", and that "the Google Trust and Safety team will contact you when it is time to initiate the security assessment process."
 - The Workspace user data policy says restricted-scope apps must follow CASA, and "depending on the API being accessed and number of user grants or users, we may also require" a periodic assessment and Letter of Assessment.
 
-So: state plainly in the submission that Shift has no servers and all data stays on the user's device (section 1), and let Google decide. **Unconfirmed** whether Google will waive the assessment for Shift; if Trust and Safety asks for one, it's the step below. Get the checklist in shape either way, since the policy's required security measures apply regardless.
+Describe the local cache and each optional transfer in the submission. Google’s assessment decision for this release remains unconfirmed.
 
 ### Which level
 
@@ -127,20 +127,20 @@ The CASA categories below come from the App Defense Alliance CASA page. The "req
 | Authentication / OAuth integration | Secure OAuth flow, no tokens in URLs, state checked. | Desktop loopback flow with PKCE (S256) and a random `state`, checked on return (`auth.rs:111` `sign_in`). The redirect goes to `127.0.0.1` on a random port. Only the auth code crosses the redirect, and it's exchanged with the verifier. `prompt=consent select_account`. | Done |
 | Client secret | Secrets stored securely, not hard-coded. | The Desktop client "secret" is baked into the binary by `build.rs`. Google documents that installed-app secrets aren't confidential, and PKCE protects the flow (`auth.rs:34` comment). A scanner may still flag it as a hard-coded secret: be ready to explain. | Explain |
 | Token storage at rest | "Keeping user data and credentials, specifically tokens such as OAuth access and refresh tokens, encrypted at rest"; keys in a hardware or equivalent key store. | Refresh tokens are in the macOS Keychain via `keyring` 4 with the `apple-native-keyring-store` backend (`auth.rs:48`; `Cargo.lock`). Access tokens are memory-only, and expire a minute early (`auth.rs:83`). | Done |
-| Session management | Invalidate sessions on logout. | **Sign out** deletes the Keychain item and the local database (`lib.rs:491`), but doesn't revoke the token at Google. | Gap: call `https://oauth2.googleapis.com/revoke` on sign-out |
+| Session management | Invalidate sessions on logout. | Sign-out attempts Google token revocation, removes the Keychain item and removes the local cache. | Revocation can fail offline. |
 | Data at rest on the device | Encrypt user data "stored on portable devices or portable electronic media" with an industry-standard method. | The SQLite cache is a plain file in the app data folder. It's protected by macOS user permissions, and by FileVault if the user has it on. | Gap: decide between SQLCipher (encrypted DB, key in Keychain) or documenting reliance on FileVault. **Unconfirmed** whether an assessor accepts FileVault alone |
 | Communications | TLS for all traffic. | `reqwest` with `rustls`, HTTPS only to Google endpoints (`Cargo.toml`). The loopback redirect is plain HTTP on 127.0.0.1, as Google's desktop flow requires. | Done |
-| Data validation: untrusted email HTML | Sanitise untrusted content, no script execution. | Email HTML renders in a sandboxed iframe with its own CSP `script-src 'none'; form-action 'none'` placed before the email markup; `meta http-equiv` and `base` tags are stripped from the email first (`src/main.ts:355` `cleanEmail`, `:362` `mountEmail`). The frame also inherits the app CSP (`index.html:7`: `default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'`). Links open in the system browser only for `http(s):` and `mailto:`. Remote images are blocked by default (`loadRemoteImages: false`, "Load images" bar). | Done, with one weak point (next row) |
-| Iframe sandbox | `allow-scripts` + `allow-same-origin` together let a framed page remove its own sandbox. | Shift needs both: WebKit drops the click listener without `allow-scripts`, and sizing needs same-origin (`main.ts:364` comment). Scripts are blocked by two CSPs instead. An assessor may flag the combination. | Explain, or test that no script can run (e.g. `<script>`, `onerror=`, `javascript:` URLs, SVG scripts) and record the result |
-| App CSP | No unsafe directives, no dev leftovers. | `style-src 'unsafe-inline'` (emails rely on inline styles); `img-src` allows `http:`; `connect-src` includes `ws://localhost:1420` (the Vite dev server) in release builds too. Tauri's own CSP is `null` because the page sets it (`tauri.conf.json`). | Gap: drop `ws://localhost:1420` and `http:` from the release CSP |
+| Data validation for email HTML | Sanitise sender-controlled content. | DOMPurify cleans markup before Shift adds its frame CSP. Remote images default to blocked. | Check the email reader, forward preview and HTML signature preview in the release build. |
+| Iframe sandbox | Isolate mail from app privileges. | The reader uses an opaque origin with the packaged frame script for sizing and links. The quote and signature previews allow same-origin sizing and disable scripts. | Verified in source. |
+| App CSP | Exclude development permissions from releases. | Vite removes the development WebSocket from the release policy. The reader permits HTTP images after the user enables remote content. | Verified in the generated index. |
 | Untrusted file downloads | Safe handling of files from email. | Attachment names are sanitised (no `/ \ :` or control characters, no leading dot). Files are written with `create_new` so they never follow a symlink or overwrite. They get the `com.apple.quarantine` flag, so Gatekeeper checks apps and Office opens macros in Protected View (`lib.rs:1257` `write_download`, test at `:1646`). Apps and scripts are shown in Finder, not opened. | Done |
 | Least privilege in the app | Limit what the webview can do. | Tauri capabilities: `core:default`, `core:window:allow-start-dragging`, `opener:default` only (`src-tauri/capabilities/default.json`). `withGlobalTauri: false`. | Done. `opener:default` scope **unconfirmed**: check it doesn't allow opening arbitrary local paths from the webview |
 | Configuration: components up to date | No known-vulnerable dependencies. | No dependency audit is set up (no CI in `.github/`). | Gap: run `cargo audit` and `bun audit`, fix findings, keep the reports |
 | Configuration: debug off | No debug modes in production. | Release profile strips symbols and uses `panic = "abort"`. Logs go to stderr only and include account emails and thread ids (`lib.rs:228`, `:382`), not message content. | Mostly done: check devtools are off in release builds |
 | Data deletion on request | Show the app can delete user data when asked. | Sign out deletes local mail and token. The privacy policy explains this and links to myaccount.google.com/permissions. Uninstalling the app (dragging it to the Bin) leaves the data folder behind. | Gap: add a "delete all Shift data" path or document where the folder is |
-| Telemetry / transfers | Limited Use: no transfers, no human reading. | No analytics, no crash reporting, no servers. | Done |
-| AI features | The policy requires prompt injection protection, and any AI provider is a transfer that must be disclosed. | Settings has an AI section placeholder (`soon(...)`) and AI keys go to the Keychain. Nothing is sent anywhere today. | Gap if shipped: don't ship AI features before verification, or disclose them in the privacy policy, video and justification first |
-| Google branding | The button that starts the grant must follow Google's branding guidelines. | The first-run button is a plain Shift `primary` button labelled "Sign in with Google" (`index.html:21`), without the Google "G" mark or Google's button style. | Gap: use Google's branded sign-in button style |
+| Telemetry and transfers | Disclose data flows. | Shift has no mail backend or analytics. Optional AI, logo and remote image requests are documented in the privacy policy. | Include these in the submission. |
+| AI features | Disclose provider access. | Rewriting sends selected text. Reply drafting sends conversation context. Inbox sorting sends sender, subject and preview. The user supplies the provider and its credentials. | Include a configured example in the verification video. |
+| Google branding | Use the Google sign-in artwork. | The first-run screen uses the light and dark Google assets. | Compare the shipping sign-in screen with the submitted video. |
 
 ---
 
@@ -188,7 +188,7 @@ Google Auth Platform: `https://console.cloud.google.com/auth/overview?project=sh
    - **Demo video:** the unlisted YouTube link.
    - **What features will you use?** (permitted app type): pick the Gmail option matching "Built-in and web email clients that allow users to compose, send, read, and process email via a user interface" (exact option text in the console **unconfirmed**). If unsure, Google says you can leave it blank and they decide.
    - **Up to three documentation links:** `https://getshiftmail.com`, `https://getshiftmail.com/privacy`, `https://getshiftmail.com/terms`.
-   - Any question about servers or data storage: "Shift has no servers. Google user data is fetched directly to the user's Mac, stored only there, and never transmitted to TALKK or third parties."
+   - Any question about servers or data storage: "Shift fetches mail directly from Google and caches it on the user’s device. The user can configure AI features that send mail data directly to their provider. Optional logos and remote images contact the services described in the privacy policy."
 3. Submit. Then watch the contact inboxes: Trust and Safety follows up by email, and the review pauses while it waits for an answer. If they ask for a security assessment, they assign it and you pick an authorised lab.
 
 ### Timelines and costs
@@ -214,7 +214,7 @@ In rough order of how likely they are to hold up the review:
 4. **Local mail cache isn't encrypted.** Google's policy requires encrypting user data on portable devices. Decide on SQLCipher with the key in the Keychain, or a written reliance on FileVault (check with the lab first).
 5. **Partly done: release CSP.** Release builds drop `ws://localhost:1420` (a Vite build step). `http:` stays in `img-src` on purpose: remote images load only after the user chooses Load images, and many senders still serve images over http.
 6. **Done: dependency audit (24 Nov 2026).** `bun audit`: no vulnerabilities in 106 packages. `cargo audit`: no vulnerabilities; 6 warnings, 5 for unmaintained crates (chrono, proc-macro-error, zbus_names, zvariant, zvariant_derive) and 1 unsoundness in `glib` 0.18, a Linux-only GTK dependency that isn't compiled into the macOS app. Re-run both before the assessment and keep the output.
-7. **Iframe `allow-scripts allow-same-origin`.** Protected by two CSPs, but expect a question. Write a short test note showing scripts can't run in email frames.
+7. **Email sandbox.** Record the reader and preview policies from the submitted build. The reader allows its packaged frame script in an opaque origin.
 8. **No "delete all data" path beyond sign-out.** Uninstalling leaves the data folder. Add a reset option or document the folder in the privacy policy.
 9. **AI features are built and must be disclosed.** Write with AI, Draft a reply, Auto-label and Clean up Inbox send Gmail data (the text, the conversation, or sender/subject/preview) to the AI provider the user configures, from the user's Mac with their own key. The privacy policy now says so (site/src/pages/privacy.astro, "AI features" and Limited Use). Mention it in the scope justification and show one AI feature in the video, or ship the verified build with AI hidden and add it after.
 10. **Video must use a real Gmail account and the shipped client ID**, not demo mode.

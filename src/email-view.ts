@@ -9,7 +9,7 @@ import type { Label, MailCore, Message, Thread } from "./core/mail";
 import { inviteCard, isCalendarFile } from "./invite";
 import { IS_IOS } from "./platform";
 import { FOLD_CSS } from "./quote";
-import { bareEmail, displayName, splitList } from "./recipients";
+import { bareEmail, displayName, logoDomain, splitList } from "./recipients";
 import { accountSettings, settings } from "./settings";
 import { toast } from "./toast";
 
@@ -18,12 +18,16 @@ export const esc = (s: string) =>
 
 export { bareEmail, displayName };
 
+const rowTime = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const rowDay = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const rowDate = new Intl.DateTimeFormat();
+
 export function shortDate(ms: number) {
   const d = new Date(ms);
   const now = new Date();
-  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  if (d.getFullYear() === now.getFullYear()) return d.toLocaleDateString([], { month: "short", day: "numeric" });
-  return d.toLocaleDateString();
+  if (d.toDateString() === now.toDateString()) return rowTime.format(d);
+  if (d.getFullYear() === now.getFullYear()) return rowDay.format(d);
+  return rowDate.format(d);
 }
 
 const hash = (text: string) => [...text].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 0);
@@ -74,32 +78,6 @@ export const labelDot = (_name: string, color: string | null) =>
     ? `<span class="label-dot" data-color="${color.slice(1).toLowerCase()}"></span>`
     : `<span class="label-dot none"></span>`;
 
-const PERSONAL_DOMAINS = new Set([
-  "gmail.com",
-  "googlemail.com",
-  "outlook.com",
-  "hotmail.com",
-  "live.com",
-  "msn.com",
-  "icloud.com",
-  "me.com",
-  "mac.com",
-  "yahoo.com",
-  "aol.com",
-  "proton.me",
-  "protonmail.com",
-  "fastmail.com",
-  "bigpond.com",
-]);
-
-// shortcut: approximates the registrable domain (handles com.au/co.uk style suffixes); swap in a public-suffix list if logos misfire.
-function siteDomain(domain: string) {
-  const parts = domain.split(".");
-  const n =
-    parts.length > 2 && parts.at(-1)!.length === 2 && /^(com|co|org|net|gov|edu|ac)$/.test(parts.at(-2)!) ? 3 : 2;
-  return parts.slice(-n).join(".");
-}
-
 /** The Copy button for an email's one-time code. Clicks are the interface's to handle, by `data-code`. */
 export function codeChip(code: string) {
   return `<button type="button" class="code-chip" data-code="${esc(code)}" data-tip="Copy code" aria-label="Copy code ${esc(code)}"><i class="ti ti-copy" aria-hidden="true"></i>Copy ${esc(code)}</button>`;
@@ -118,8 +96,7 @@ export function avatar(addr: string) {
       .join("")
       .toUpperCase() || "?";
   const color = hash(email) % 8;
-  const domain = email.split("@")[1] ?? "";
-  const site = domain && !PERSONAL_DOMAINS.has(domain) ? siteDomain(domain) : "";
+  const site = logoDomain(email, settings.appearance);
   const known = site ? logos.get(site) : false;
   // Initials show until a logo has loaded once; after that the domain's logo is drawn straight away.
   const logo =
@@ -198,8 +175,9 @@ export function decodeEntities(s: string) {
   return t.value;
 }
 
+// break-word, not anywhere: anywhere also shrinks table columns to a letter wide (order tables, receipts).
 export const EMAIL_CSS = `<style>
-  body { margin: 0; padding: 16px; font: 14px/1.5 -apple-system, system-ui, sans-serif; color: #1d1d1f; overflow-wrap: anywhere; }
+  body { margin: 0; padding: 16px; font: 14px/1.5 -apple-system, system-ui, sans-serif; color: #1d1d1f; overflow-wrap: break-word; }
   img { max-width: 100%; height: auto; }
   blockquote { margin-left: 0; padding-left: 12px; border-left: 3px solid #ddd; color: #555; }
   ${FOLD_CSS}
@@ -232,6 +210,8 @@ export function cleanEmail(html: string): { html: string; remote: boolean } {
       "frame",
       "object",
       "embed",
+      // MathML elements follow an href on click in WebKit, inside the frame.
+      "math",
     ],
   });
   const doc = new DOMParser().parseFromString(clean, "text/html");
@@ -264,8 +244,8 @@ export function mountEmail(
   // Hidden until it reports its height, so the default 150px frame and the sender's raw fonts never show.
   frame.classList.add("loading");
   frame.srcdoc =
-    `<meta http-equiv="Content-Security-Policy" content="${csp}"><script defer src="${script}"${
-      settings.appearance.uniformEmailFont ? ` data-even="${settings.appearance.emailTextSize}"` : ""
+    `<meta http-equiv="Content-Security-Policy" content="${csp}"><meta http-equiv="x-dns-prefetch-control" content="off"><script defer src="${script}"${
+      settings.appearance.uniformEmailFont ? ` data-even="${esc(String(settings.appearance.emailTextSize))}"` : ""
     }${fit ? ' data-fit="1"' : ""}></script>` +
     EMAIL_CSS +
     clean.html +

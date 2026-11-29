@@ -61,16 +61,34 @@ async fn tls_stream(host: &str, port: u16) -> Result<TlsStream<TcpStream>> {
 }
 
 pub async fn connect(cfg: &Config, password: &str) -> Result<Session> {
-    let mut client = async_imap::Client::new(tls_stream(&cfg.imap_host, cfg.imap_port).await?);
-    client
-        .read_response()
-        .await?
-        .context("The mail server closed the connection")?;
-    client
-        .login(&cfg.user, password)
+    let stream = tls_stream(&cfg.imap_host, cfg.imap_port).await?;
+    login(stream, &cfg.user, password, TIMEOUT)
         .await
-        .map_err(|(e, _)| anyhow::Error::new(e))
-        .with_context(|| format!("{} refused the email address or password", cfg.imap_host))
+        .with_context(|| format!("Couldn't sign in to {}", cfg.imap_host))
+}
+
+async fn login<T>(
+    stream: T,
+    user: &str,
+    password: &str,
+    timeout: Duration,
+) -> Result<async_imap::Session<T>>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let mut client = async_imap::Client::new(stream);
+    tokio::time::timeout(timeout, async move {
+        client
+            .read_response()
+            .await?
+            .context("The mail server closed the connection")?;
+        client
+            .login(user, password)
+            .await
+            .map_err(|(e, _)| anyhow::Error::new(e))
+    })
+    .await
+    .context("The mail server did not answer during sign-in")?
 }
 
 /// Sends one message over SMTP to `to` (every recipient, Bcc included).
@@ -277,6 +295,19 @@ fn flag_text(f: &Fetch) -> String {
         .collect();
     flags.sort();
     flags.join(" ")
+}
+
+/// `old` (flag_text's sorted, space-separated form) with each (flag, on) set or cleared.
+fn with_flags(old: &str, changes: &[(&str, bool)]) -> String {
+    let mut set: std::collections::BTreeSet<&str> = old.split_whitespace().collect();
+    for &(flag, on) in changes {
+        if on {
+            set.insert(flag);
+        } else {
+            set.remove(flag);
+        }
+    }
+    set.into_iter().collect::<Vec<_>>().join(" ")
 }
 
 fn hash_id(prefix: &str, key: &str) -> String {
@@ -596,15 +627,20 @@ fn store(
             }
         }
         let thread = thread_for(c, msgid.as_deref(), &refs, &id)?;
-        let date = m
-            .date()
-            .map(|d| d.to_timestamp() * 1000)
-            .or(internal_date)
+        // When the server got it, like Gmail's internalDate: a sender's Date header can be anything, even years ahead.
+        let date = internal_date
+            .or_else(|| m.date().map(|d| d.to_timestamp() * 1000))
             .unwrap_or_else(crate::now_ms);
         c.execute(
             "INSERT INTO imap_messages (id, thread_id, msgid, refs, date, raw) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![id, thread, msgid.unwrap_or_default(), refs.join(" "), date, raw],
         )?;
+        for r in &refs {
+            c.execute(
+                "INSERT OR IGNORE INTO imap_refs (ref, id) VALUES (?1, ?2)",
+                [r, &id],
+            )?;
+        }
     }
     c.execute(
         "INSERT OR REPLACE INTO imap_uids (folder, uid, id, flags) VALUES (?1, ?2, ?3, ?4)",
@@ -632,7 +668,7 @@ fn thread_for(c: &Connection, msgid: Option<&str>, refs: &[String], id: &str) ->
     if let Some(own) = msgid {
         let found: Option<String> = c
             .query_row(
-                "SELECT thread_id FROM imap_messages WHERE instr(refs, ?1) > 0",
+                "SELECT m.thread_id FROM imap_refs r JOIN imap_messages m ON m.id = r.id WHERE r.ref = ?1",
                 [own],
                 |row| row.get(0),
             )
@@ -846,9 +882,7 @@ pub fn is_transient(e: &anyhow::Error) -> bool {
             c.downcast_ref::<Error>(),
             Some(Error::No(_) | Error::Bad(_) | Error::Validate(_))
         )
-    }) && !e
-        .to_string()
-        .contains("refused the email address or password")
+    })
 }
 
 /// One copy of a message on the server.
@@ -973,19 +1007,20 @@ pub async fn apply(
     trash: bool,
 ) -> Result<()> {
     let copies = copies(&a.db(), thread)?;
-    let mut flags = Vec::new();
+    // (flag, set or cleared)
+    let mut flags: Vec<(&str, bool)> = Vec::new();
     let has = |list: &[String], l: &str| list.iter().any(|x| x == l);
     if has(remove, "UNREAD") {
-        flags.push("+FLAGS.SILENT (\\Seen)");
+        flags.push(("\\Seen", true));
     }
     if has(add, "UNREAD") {
-        flags.push("-FLAGS.SILENT (\\Seen)");
+        flags.push(("\\Seen", false));
     }
     if has(add, "STARRED") {
-        flags.push("+FLAGS.SILENT (\\Flagged)");
+        flags.push(("\\Flagged", true));
     }
     if has(remove, "STARRED") {
-        flags.push("-FLAGS.SILENT (\\Flagged)");
+        flags.push(("\\Flagged", false));
     }
     let label_target = add
         .iter()
@@ -997,16 +1032,37 @@ pub async fn apply(
     for (folder, list) in by_folder {
         s.select(folder).await?;
         let all: Vec<u32> = list.iter().map(|c| c.uid).collect();
-        for op in &flags {
-            s.uid_store(uid_set(&all), op)
+        for (flag, on) in &flags {
+            let op = format!("{}FLAGS.SILENT ({flag})", if *on { '+' } else { '-' });
+            s.uid_store(uid_set(&all), &op)
                 .await?
                 .try_collect::<Vec<_>>()
                 .await?;
         }
+        // Kept in step here too: the conversation is rebuilt from these rows right after, and the old flags would
+        // show it unread (or unpinned) again until the next sync.
+        if !flags.is_empty() {
+            let c = a.db();
+            for uid in &all {
+                let old: String = c.query_row(
+                    "SELECT flags FROM imap_uids WHERE folder = ?1 AND uid = ?2",
+                    params![folder, uid],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    "UPDATE imap_uids SET flags = ?3 WHERE folder = ?1 AND uid = ?2",
+                    params![folder, uid, with_flags(&old, &flags)],
+                )?;
+            }
+        }
         let label = &list[0].label;
         let dest = match destination(label, add, remove, trash) {
             Some("ARCHIVE") => Some(archive_folder(s, a).await?),
-            Some("LABEL") => label_target.filter(|l| *l != label).cloned(),
+            // A label's id is the folder's name when it was first seen; a rename since changed the folder's name.
+            Some("LABEL") => match label_target.filter(|l| *l != label) {
+                Some(l) => Some(folder_for(&a.db(), l)?.unwrap_or_else(|| l.clone())),
+                None => None,
+            },
             Some(l) => folder_for(&a.db(), l)?,
             None => None,
         };
@@ -1254,6 +1310,22 @@ mod tests {
     const FIRST: &[u8] = b"From: \"Ann, Smith\" <ann@example.com>\r\nTo: me@example.com\r\nSubject: =?utf-8?q?Caf=C3=A9?=\r\nMessage-ID: <1@example.com>\r\nDate: Sat, 20 Nov 2021 14:22:01 -0800\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nCaf=E9 tomorrow?\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>Caf&eacute; tomorrow?</p>\r\n--b--\r\n";
     const REPLY: &[u8] = b"From: me@example.com\r\nTo: Ann <ann@example.com>\r\nSubject: Re: Cafe\r\nMessage-ID: <2@example.com>\r\nIn-Reply-To: <1@example.com>\r\nReferences: <1@example.com>\r\nDate: Sat, 20 Nov 2021 15:00:00 -0800\r\n\r\nYes!\r\n";
 
+    #[tokio::test]
+    async fn silent_or_disconnected_imap_login_keeps_offline_work_pending() {
+        let (client, _silent_server) = tokio::io::duplex(64);
+        let result = login(client, "fixture", "", Duration::from_millis(20)).await;
+        let error = result.expect_err("silent sign-in must time out");
+        assert!(is_transient(&error));
+        assert!(error.to_string().contains("did not answer"));
+
+        use async_imap::error::Error;
+        let lost = anyhow::Error::new(Error::ConnectionLost).context("Couldn't sign in");
+        let refused =
+            anyhow::Error::new(Error::No("Login refused".into())).context("Couldn't sign in");
+        assert!(is_transient(&lost));
+        assert!(!is_transient(&refused));
+    }
+
     #[test]
     fn a_raw_message_reads_like_a_gmail_one() {
         let m = to_gmail("m1", 5, FIRST, &["INBOX".into()]).expect("parsed");
@@ -1329,6 +1401,18 @@ mod tests {
     #[test]
     fn marking_read_moves_nothing() {
         assert_eq!(destination("INBOX", &[], &["UNREAD".into()], false), None);
+    }
+
+    #[test]
+    fn flag_changes_keep_the_stored_form() {
+        assert_eq!(
+            with_flags("\\Answered", &[("\\Seen", true)]),
+            "\\Answered \\Seen"
+        );
+        assert_eq!(
+            with_flags("\\Flagged \\Seen", &[("\\Seen", false)]),
+            "\\Flagged"
+        );
     }
 
     #[test]

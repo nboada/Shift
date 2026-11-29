@@ -1,3 +1,4 @@
+import { renderQuote } from "./email-view";
 import { iconClass } from "./icons";
 import { DEVICE, IS_IOS } from "./platform";
 import { invoke } from "@tauri-apps/api/core";
@@ -20,18 +21,18 @@ import {
   signatureFor,
 } from "./settings";
 
-const SECTIONS: [string, string, string][] = [
+/** Most used first, related options together, and AI (keys, mail sent to a provider) last. */
+export const SETTINGS_SECTIONS: [string, string, string][] = [
   ["general", "General", "gear-six"],
-  ["appearance", "Appearance", "palette"],
   ["accounts", "Accounts", "user-circle"],
-  ["ai", "AI", "message-ai"],
-  ["notifications", "Notifications", "bell"],
-  ["scheduling", "Scheduling", "calendar-blank"],
   ["inbox", "Inbox", "tray"],
   ["composer", "Composer", "pencil-simple-line"],
+  ["notifications", "Notifications", "bell"],
+  ["appearance", "Appearance", "palette"],
   ["accessibility", "Accessibility", "text-aa"],
-  ["swipes", "Swipes", "hand-swipe-left"],
   ["shortcuts", "Keyboard shortcuts", "keyboard"],
+  ["swipes", "Swipes", "hand-swipe-left"],
+  ["ai", "AI", "message-ai"],
 ];
 
 const SWIPE_ACTIONS: [string, string][] = [
@@ -413,7 +414,7 @@ const render: Record<string, () => string> = {
         row(
           "Auto-label new mail",
           toggle("ai.autoLabel"),
-          "Adds one of your labels to new Inbox mail when one clearly fits. Emails that already have a label are left as they are, and you can undo each one.",
+          "Adds one of your labels to new Inbox mail when one clearly fits. Emails that already have one of your labels are left as they are.",
         ) +
           (settings.ai.autoLabel
             ? `<div id="ai-label-rules" class="ai-label-rules"><p class="group-note">Loading your labels…</p></div>`
@@ -423,17 +424,22 @@ const render: Record<string, () => string> = {
   },
 
   general: () =>
-    // iOS has no login items: the system decides when the app runs.
-    (IS_IOS
-      ? ""
-      : group(
-          "Startup",
-          row(
-            "Open Shift at login",
-            `<input type="checkbox" class="switch" role="switch" id="open-at-login" />`,
-            "Starts hidden in the Dock, so new mail notifications arrive without opening a window.",
-          ),
-        )) +
+    group(
+      "Reading",
+      row("Mark as read when opened", toggle("general.markReadOnOpen")) +
+        (IS_IOS
+          ? ""
+          : row(
+              "After archiving or deleting",
+              select("general.afterRemove", [
+                ["next", "Open the next email"],
+                ["previous", "Open the previous email"],
+                ["list", "Go back to the list"],
+              ]),
+              "Next is the older email below it; previous is the newer one above.",
+            )) +
+        row("Ask before deleting", toggle("general.confirmDelete")),
+    ) +
     group(
       "Sync",
       row(
@@ -448,11 +454,17 @@ const render: Record<string, () => string> = {
         `Opened mail always loads from this ${DEVICE} instantly.`,
       ),
     ) +
-    group(
-      "Reading",
-      row("Mark as read when opened", toggle("general.markReadOnOpen")) +
-        row("Ask before deleting", toggle("general.confirmDelete")),
-    ) +
+    // iOS has no login items: the system decides when the app runs.
+    (IS_IOS
+      ? ""
+      : group(
+          "Startup",
+          row(
+            "Open Shift at login",
+            `<input type="checkbox" class="switch" role="switch" id="open-at-login" />`,
+            "Starts hidden in the Dock, so new mail notifications arrive without opening a window.",
+          ),
+        )) +
     // iOS updates come from the App Store.
     (IS_IOS
       ? ""
@@ -503,6 +515,11 @@ const render: Record<string, () => string> = {
             ]),
           )) +
         row("Show avatars", toggle("appearance.showAvatars")) +
+        row(
+          "Look up sender logos",
+          toggle("appearance.senderLogos", !settings.appearance.showAvatars),
+          "Send company domains to Google’s icon service to show logos in place of initials.",
+        ) +
         row(
           "Preview lines",
           segmented("appearance.snippetLines", [
@@ -558,6 +575,20 @@ const render: Record<string, () => string> = {
         ),
     ) +
     group(
+      "In-app messages",
+      row(
+        "Toast duration",
+        select("notifications.toastSeconds", [
+          [0, "Automatic"],
+          [4, "4 seconds"],
+          [8, "8 seconds"],
+          [15, "15 seconds"],
+          [30, "30 seconds"],
+        ]),
+        "How long confirmations with Undo stay on screen; other messages stay half as long, and hovering keeps any of them up. Set the Undo send window in Composer.",
+      ),
+    ) +
+    group(
       "",
       row(
         "Try it",
@@ -567,40 +598,6 @@ const render: Record<string, () => string> = {
           : "Uses your sound setting. If nothing shows, allow Shift in System Settings → Notifications.",
       ),
     ),
-
-  scheduling: () =>
-    group(
-      "Send later",
-      row(
-        "Later today",
-        select("scheduling.laterTodayHours", [
-          [1, "In 1 hour"],
-          [2, "In 2 hours"],
-          [3, "In 3 hours"],
-          [4, "In 4 hours"],
-        ]),
-      ) +
-        row(
-          "Mornings start at",
-          `<input type="time" data-path="scheduling.morning" value="${esc(settings.scheduling.morning)}" />`,
-          "Used for Tomorrow, This weekend and Next week.",
-        ) +
-        row(
-          "This weekend",
-          segmented("scheduling.weekendDay", [
-            ["saturday", "Saturday"],
-            ["sunday", "Sunday"],
-          ]),
-        ) +
-        row(
-          "Next week",
-          segmented("scheduling.nextWeekDay", [
-            ["monday", "Monday"],
-            ["sunday", "Sunday"],
-          ]),
-        ),
-    ) +
-    `<p class="hint">Scheduled emails wait in Gmail Drafts and are sent by Shift, so it needs to be open at the send time. If it isn't, they go out the next time it opens.</p>`,
 
   inbox: () =>
     group(
@@ -646,41 +643,27 @@ const render: Record<string, () => string> = {
 
   composer: () =>
     group(
-      "Replying",
-      // The phone always writes in its compose sheet and asks which reply each time.
-      (IS_IOS
-        ? ""
-        : row(
-            "Write replies",
-            segmented("composer.replyIn", [
-              ["inline", "In the email"],
-              ["window", "In a window"],
-            ]),
-            "Replies and forwards open under the email, or in a window like a new email.",
-          ) +
-          row(
-            "Default reply",
-            segmented("composer.defaultReply", [
-              ["reply", "Reply"],
-              ["all", "Reply all"],
-            ]),
-            "What R and ⌘R do. The other is always ⇧R.",
-          )) + row("Quote the original message", toggle("composer.quoteOriginal")),
-    ) +
-    group(
       "Sending",
-      (ctx.accounts().length > 1
-        ? row(
-            "Send new emails from",
-            select("composer.defaultFrom", [
-              ["", "First account"],
-              ...ctx
-                .accounts()
-                .map((a): [string, string] => [a, accountSettings(a).title ? `${accountSettings(a).title} (${a})` : a]),
-            ]),
-            "When viewing all accounts. Replies are sent from the account the email came to.",
-          )
-        : "") +
+      row(
+        "Check before sending",
+        toggle("composer.checkBeforeSend"),
+        "Asks first when an email has no subject, or mentions an attachment that isn't there.",
+      ) +
+        (ctx.accounts().length > 1
+          ? row(
+              "Send new emails from",
+              select("composer.defaultFrom", [
+                ["", "First account"],
+                ...ctx
+                  .accounts()
+                  .map((a): [string, string] => [
+                    a,
+                    accountSettings(a).title ? `${accountSettings(a).title} (${a})` : a,
+                  ]),
+              ]),
+              "When viewing all accounts. Replies are sent from the account the email came to.",
+            )
+          : "") +
         row(
           "Undo send",
           segmented("composer.undoSendSeconds", [
@@ -689,9 +672,32 @@ const render: Record<string, () => string> = {
             [5, "5s"],
             [10, "10s"],
             [20, "20s"],
+            [30, "30s"],
           ]),
           "Wait before sending so you can take it back.",
         ),
+    ) +
+    group(
+      "Replying",
+      // The phone always writes in its compose sheet and asks which reply each time.
+      (IS_IOS
+        ? ""
+        : row(
+            "Default reply",
+            segmented("composer.defaultReply", [
+              ["reply", "Reply"],
+              ["all", "Reply all"],
+            ]),
+            "What the Reply shortcut does. Reply all uses the other reply action.",
+          ) +
+          row(
+            "Write replies",
+            segmented("composer.replyIn", [
+              ["inline", "In the email"],
+              ["window", "In a window"],
+            ]),
+            "Replies and forwards open under the email, or in a window like a new email.",
+          )) + row("Quote the original message", toggle("composer.quoteOriginal")),
     ) +
     group(
       "Signature",
@@ -701,12 +707,44 @@ const render: Record<string, () => string> = {
           ["text", "Plain text"],
           ["html", "HTML"],
         ]),
-        "Added to new emails, replies and forwards.",
+        "Added to new emails, replies and forwards. Each account can have its own, in Accounts.",
       ) +
         signatureFields(
           signatureFor(undefined),
           (f) => `data-path="composer.${f === "html" ? "signatureHtml" : "signature"}"`,
         ),
+    ) +
+    group(
+      "Send later",
+      row(
+        "Later today",
+        select("scheduling.laterTodayHours", [
+          [1, "In 1 hour"],
+          [2, "In 2 hours"],
+          [3, "In 3 hours"],
+          [4, "In 4 hours"],
+        ]),
+      ) +
+        row(
+          "Mornings start at",
+          `<input type="time" data-path="scheduling.morning" value="${esc(settings.scheduling.morning)}" />`,
+          "Used for Tomorrow, This weekend and Next week.",
+        ) +
+        row(
+          "This weekend",
+          segmented("scheduling.weekendDay", [
+            ["saturday", "Saturday"],
+            ["sunday", "Sunday"],
+          ]),
+        ) +
+        row(
+          "Next week",
+          segmented("scheduling.nextWeekDay", [
+            ["monday", "Monday"],
+            ["sunday", "Sunday"],
+          ]),
+        ) +
+        `<p class="group-note">Scheduled emails wait in Drafts and are sent by Shift, so it needs to be open at the send time. If it isn't, they go out the next time it opens.</p>`,
     ),
 
   accessibility: () =>
@@ -791,7 +829,7 @@ function show(section: string) {
   root()
     .querySelectorAll<HTMLElement>("[data-section]")
     .forEach((b) => b.classList.toggle("active", b.dataset.section === section));
-  document.getElementById("settings-title")!.textContent = SECTIONS.find(([id]) => id === section)![1];
+  document.getElementById("settings-title")!.textContent = SETTINGS_SECTIONS.find(([id]) => id === section)![1];
   const back = root().querySelector(".settings-back span");
   if (back) back.textContent = accountOpen && section === "accounts" ? "Accounts" : "Settings";
   panel().innerHTML = render[section]();
@@ -833,7 +871,7 @@ function searchIndex(): Hit[] {
     });
   };
   accountOpen = null;
-  for (const [section] of SECTIONS) {
+  for (const [section] of SETTINGS_SECTIONS) {
     if (IS_IOS && section === "shortcuts") continue;
     read(section, render[section]());
   }
@@ -847,7 +885,7 @@ function searchIndex(): Hit[] {
 
 /** Where a result sits: "Composer · Signature", "Accounts · Personal · Signature". */
 function hitPlace(h: Hit) {
-  const section = SECTIONS.find(([s]) => s === h.section)![1];
+  const section = SETTINGS_SECTIONS.find(([s]) => s === h.section)![1];
   const account = h.account ? accountSettings(h.account).title || h.account : "";
   return [section, account, h.group].filter(Boolean).join(" · ");
 }
@@ -969,10 +1007,7 @@ const previewSignature = () =>
 /** Live preview of an HTML signature. Sandboxed without scripts, so pasted markup can't run code. */
 export function renderSignaturePreview(frame: HTMLIFrameElement | null, html: string) {
   if (!frame) return;
-  frame.onload = () => (frame.style.height = `${frame.contentDocument?.documentElement.scrollHeight ?? 60}px`);
-  frame.srcdoc = `<style>body{margin:0;padding:10px 12px;font:14px/1.5 -apple-system,system-ui,sans-serif;color:#1d1d1f}</style>${
-    html || '<span style="color:#999">Nothing yet</span>'
-  }`;
+  renderQuote(frame, html || "<p>Nothing yet</p>");
 }
 
 /** Whether "Different model per task" is open, so re-rendering the section keeps it as the user left it. */
@@ -1104,7 +1139,7 @@ export function initSettings(c: Ctx) {
       ? `<header class="settings-nav-head"><h2>Settings</h2><button id="settings-close" class="settings-done">Done</button></header>`
       : `<button id="settings-close" class="icon settings-close" data-tip="Close (Esc)"><i class="ti ti-x"></i></button>`) +
     `<label class="settings-search"><i class="${iconClass("magnifying-glass")}" aria-hidden="true"></i><input id="settings-search" type="search" placeholder="Search" aria-label="Search settings" spellcheck="false" autocomplete="off" /></label>` +
-    SECTIONS.filter(([id]) => !(IS_IOS && id === "shortcuts"))
+    SETTINGS_SECTIONS.filter(([id]) => !(IS_IOS && id === "shortcuts"))
       .map(
         ([id, label, icon]) =>
           `<button data-section="${id}"><i class="${iconClass(icon)}"></i><span>${label}</span>${IS_IOS ? `<i class="${iconClass("caret-right")}" aria-hidden="true"></i>` : ""}</button>`,
@@ -1204,6 +1239,7 @@ export function initSettings(c: Ctx) {
       path === "ai.model" ||
       path === "ai.autoLabel" ||
       path === "composer.signatureMode" ||
+      path === "appearance.showAvatars" ||
       path === "appearance.uniformEmailFont" ||
       task
     )
@@ -1364,7 +1400,7 @@ export function initSettings(c: Ctx) {
             done(
               "circle-check",
               `Labelled ${n} ${n === 1 ? "email" : "emails"}`,
-              `Each shows "Labelled by AI" with Undo`,
+              "Remove a label from an email's Label menu if it doesn't fit",
             );
           else done("info-circle", "Nothing to label", "No unlabelled email fits a label");
         } catch (err) {

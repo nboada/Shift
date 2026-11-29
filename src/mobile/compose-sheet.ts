@@ -13,7 +13,7 @@ import { Recipients } from "../recipients";
 import { formatWhen, quickTimes } from "../schedule";
 import { accountSettings, settings, signatureFor } from "../settings";
 import { toast } from "../toast";
-import { type Item, actionSheet } from "./sheet";
+import { type Item, actionSheet, confirmSheet } from "./sheet";
 
 /** How far the sheet is pulled down before letting go closes it. */
 const CLOSE_AT = 120;
@@ -163,6 +163,7 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
         action: { label: "Open", run: () => void compose.open(f, { ...state, touched: false }) },
       }),
     discarded: (thread) => on.discarded?.(thread),
+    confirm: (title, message, confirm) => confirmSheet({ title, message, confirm }),
     quote: quoted,
     toast,
     where: () => (mail.imapAccounts.has(compose.state?.account ?? "") ? "on your mail server" : "in Gmail"),
@@ -386,12 +387,16 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
   }
 
   async function aiWrite(work: () => Promise<string>, range: { from: number; to: number }) {
+  const owner = compose.state;
+  const original = editor.state.doc;
     const b = $<HTMLButtonElement>("[data-act=ai]");
     b.disabled = true;
     b.classList.add("busy");
     status("Writing with AI…");
     try {
       const text = await work();
+      if (compose.state !== owner) return;
+      if (editor.state.doc !== original) throw new Error("The draft changed. Try the rewrite again.");
       if (!text) throw new Error("The AI returned nothing");
       editor.chain().focus().insertContentAt(range, textToHtml(text)).run();
       compose.touch();
@@ -410,7 +415,7 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
     const own = ownText(editor);
     const rewrite = (instruction: string) => aiWrite(() => compose.aiRewrite(own.text, instruction), own);
     const items: Item[] = [];
-    if (s.context && mail.messages.length)
+    if (s.context)
       items.push({
         label: own.text ? "Draft a reply from my notes" : "Draft a reply",
         icon: "message-reply",

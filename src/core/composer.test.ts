@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import type { OutFile } from "../attachments";
 import { settings } from "../settings";
-import { type ComposeState, type ComposeView, createComposer, messageText } from "./composer";
+import { type ComposeState, type ComposeView, createComposer, messageText, sendWarning } from "./composer";
 import type { Fields, MailCore, Message, Scheduled } from "./mail";
 
 const ME = "ana@example.com";
@@ -78,7 +78,7 @@ function fakeBackend() {
 function fakeView() {
   const typed: Fields = {};
   const shown: { fields: Fields; state: ComposeState }[] = [];
-  const toasts: { msg: string; action?: { run: () => void } }[] = [];
+  const toasts: { msg: string; expiresAt?: number; action?: { run: () => void } }[] = [];
   const errors: string[] = [];
   const kept: Fields[] = [];
   let open = false;
@@ -96,7 +96,7 @@ function fakeView() {
     kept: (f) => void kept.push(f),
     quote: (m, header) => `${header}<div data-quote="${m.id}"></div>`,
     toast(msg, opts) {
-      toasts.push({ msg, action: opts?.action });
+      toasts.push({ msg, expiresAt: opts?.expiresAt, action: opts?.action });
       return { setMessage: () => {}, close: () => {}, open: true };
     },
     where: () => "in Gmail",
@@ -123,6 +123,7 @@ function fakeMail(over: Partial<MailCore> = {}) {
     mailbox: "INBOX",
     scheduledRows: new Map<string, Scheduled>(),
     defaultAccount: () => ME,
+    loadMessages: async () => over.messages ?? [],
     refresh: () => {},
     ...over,
   } as unknown as MailCore;
@@ -242,6 +243,7 @@ test("Undo send cancels the scheduled send and reopens the email", async () => {
   expect(backend.of("send")).toHaveLength(0);
   const [{ args }] = backend.of("schedule_send");
   expect(args.draftId).toBe("d1");
+  expect(ui.toasts.at(-1)?.expiresAt).toBe(args.sendAt);
   expect(args.sendAt).toBeGreaterThan(Date.now() + 4000);
   expect(backend.scheduled.size).toBe(1);
   expect(ui.isOpen()).toBe(false);
@@ -266,14 +268,16 @@ test("a send with Undo isn't scheduled when its draft can't be saved", async () 
   expect(ui.errors.at(-1)).toMatch(/wasn't sent/);
 });
 
-test("Send later saves the draft first, and schedule_send refuses without a draft id", async () => {
+test("Send later keeps the composer open if the latest edit to a saved draft cannot be saved", async () => {
   const at = new Date(Date.now() + 3_600_000);
   const { backend, ui, compose } = setup();
   await compose.write();
+  ui.type({ to: "ben@example.net", body: "Before editing" });
+  await compose.save();
   backend.failing.add("save_draft");
-  ui.type({ to: "ben@example.net", body: "Later" });
+  ui.type({ body: "Later" });
   expect(await compose.schedule(at)).toBe(false);
-  expect(backend.of("schedule_send")[0].args.draftId).toBeNull();
+  expect(backend.of("schedule_send")).toHaveLength(0);
   expect(backend.scheduled.size).toBe(0);
   expect(ui.isOpen()).toBe(true);
 
@@ -287,8 +291,9 @@ test("Send later refuses a time in the past", async () => {
   const { backend, ui, compose } = setup();
   await compose.write();
   ui.type({ to: "ben@example.net" });
+  expect(await compose.schedule(new Date(NaN))).toBe(false);
   expect(await compose.schedule(new Date(Date.now() - 1000))).toBe(false);
-  expect(ui.errors).toEqual(["Pick a time in the future"]);
+  expect(ui.errors).toEqual(["Pick a time in the future", "Pick a time in the future"]);
   expect(backend.of("save_draft")).toHaveLength(0);
 });
 
@@ -343,6 +348,23 @@ test("a forward carries the original's attachments, and Send waits for them", as
     ["menu.pdf", "data0"],
     ["map.png", "data1"],
   ]);
+});
+
+test("Discard while a closing forward still waits on its files discards it", async () => {
+  const last = message({
+    attachments: [{ idx: 0, filename: "menu.pdf", mime: "application/pdf", size: 1000, content_id: null }],
+  });
+  const { backend, ui, compose } = setup(fakeMail({ selected: "t1", messages: [last] }));
+  backend.delays.set("attachment_data", 20);
+  const forwarding = compose.reply("forward");
+  await flush();
+  ui.type({ to: "cleo@example.net", body: "See attached" });
+  compose.touch();
+  const keeping = compose.close();
+  const discarding = compose.close(true);
+  await Promise.all([keeping, discarding, forwarding]);
+  expect(backend.of("save_draft")).toHaveLength(0);
+  expect(compose.state).toBeNull();
 });
 
 test("attachments stop at Gmail's 25 MB", async () => {
@@ -465,17 +487,37 @@ test("discarding deletes the saved draft after any save under way", async () => 
 
 test("a reopened draft waits for its Gmail draft id before saving, and picks up its Bcc", async () => {
   const { backend, ui, compose } = setup(fakeMail({ threads: [{ id: "t9", account: ME } as never] }));
-  backend.threads.set("t9", [message({ id: "m9", sender: ME, recipients: "ben@example.net", cc: "", subject: "Plan" })]);
+  backend.threads.set("t9", [
+    message({ id: "m9", draft: true, sender: ME, recipients: "ben@example.net", cc: "", subject: "Plan" }),
+    message({ id: "newer", subject: "Received later" }),
+  ]);
   backend.found.set("t9", ["r-42", "m9", "boss@example.net"]);
   backend.delays.set("find_draft", 30);
   let bcc = "";
-  expect(await compose.openDraft("t9", (b) => void (bcc = b))).toBe(true);
+  expect(
+    await compose.openDraft("t9", (b) => {
+      bcc = b;
+      ui.type({ bcc: b });
+    }),
+  ).toBe(true);
   expect(ui.shown[0].fields.subject).toBe("Plan");
   ui.type({ body: "Edited right away" });
   compose.touch();
   await compose.save();
   expect(backend.of("save_draft")[0].args.draftId).toBe("r-42");
+  expect(backend.of("save_draft")[0].args.draft.bcc).toBe("boss@example.net");
   expect(bcc).toBe("boss@example.net");
+});
+
+test("a thread's only draft keeps its Gmail draft id after the message id changes", async () => {
+  const { backend, ui, compose } = setup(fakeMail({ threads: [{ id: "t9", account: ME } as never] }));
+  backend.threads.set("t9", [message({ id: "stale", draft: true, sender: ME, recipients: "ben@example.net" })]);
+  backend.found.set("t9", ["r-42", "fresh", ""]);
+  await compose.openDraft("t9", () => {});
+  ui.type({ body: "Edited" });
+  compose.touch();
+  await compose.save();
+  expect(backend.of("save_draft")[0].args.draftId).toBe("r-42");
 });
 
 test("changing the From account moves the draft to that account", async () => {
@@ -516,12 +558,15 @@ test("editing a scheduled email puts it back on its schedule when closed", async
 test("an AI reply gets each email's own words, not the quoted history under it", async () => {
   const quote = `On Mon, 23 Nov 2026 at 09:00, Ana <${ME}> wrote:\n> ${"Earlier text. ".repeat(400)}`;
   const latest = message({ id: "m2", text: `Here is our feedback on the wireframes.\n\n${quote}` });
-  const { backend, compose } = setup(fakeMail({ selected: "t1", messages: [message(), latest] }));
+  const { backend, compose, mail } = setup(fakeMail({ selected: "t1", messages: [message(), latest] }));
   await compose.reply("reply", latest);
+  mail.selected = "other";
+  mail.messages = [message({ text: "Another account's conversation" })];
   await compose.aiReply("");
   const { conversation } = backend.of("ai_draft_reply")[0].args;
   expect(conversation).toContain("Here is our feedback on the wireframes.");
   expect(conversation).not.toContain("Earlier text.");
+  expect(conversation).not.toContain("Another account");
 });
 
 test("an email's own text stops where its quoted history starts, and one that's all quote keeps it", () => {
@@ -531,4 +576,143 @@ test("an email's own text stops where its quoted history starts, and one that's 
   expect(messageText({ text: "Done.\n\n-----Original Message-----\nFrom: Ben", html: null })).toBe("Done.");
   expect(messageText({ text: "Thanks!\n\nFrom: Ben Ito\nSent: Monday\nHi", html: null })).toBe("Thanks!");
   expect(messageText({ text: "> only a quote", html: null })).toBe("> only a quote");
+});
+
+test("sending immediately after picking a file waits for its contents", async () => {
+  const { compose, backend, ui } = setup();
+  await compose.write();
+  ui.type({ to: "ben@example.net" });
+  let release!: () => void;
+  const waiting = new Promise<void>((r) => (release = r));
+  const picking = compose.addFiles([{ name: "map.pdf", size: 1 } as File], async (f) => {
+    await waiting;
+    return { name: f.name, size: 1, mime: "application/pdf", data: "YQ==" };
+  });
+  const sending = compose.send();
+  await flush();
+  expect(backend.of("send")).toHaveLength(0);
+  release();
+  await Promise.all([picking, sending]);
+  expect(backend.of("send")[0].args.draft.attachments[0].name).toBe("map.pdf");
+});
+
+test("opening another composer waits for a close that is saving in the background", async () => {
+  const { backend, ui, compose } = setup();
+  await compose.write();
+  backend.failing.add("save_draft");
+  backend.delays.set("save_draft", 10);
+  ui.type({ to: "ben@example.net", body: "Keep this draft" });
+  compose.touch();
+  await Promise.all([compose.close(), compose.open({ subject: "Second" })]);
+  expect(ui.shown.at(-1)?.fields.body).toBe("Keep this draft");
+  expect(backend.of("save_draft")).toHaveLength(1);
+});
+
+test("quit and update restart wait for the draft to reach storage", async () => {
+  const { backend, ui, compose } = setup();
+  await compose.write();
+  ui.type({ to: "ben@example.net", body: "A pending draft" });
+  compose.touch();
+  backend.failing.add("save_draft");
+  await expect(compose.flush()).rejects.toThrow(/draft is still open/);
+  expect(ui.isOpen()).toBe(true);
+  backend.failing.clear();
+  await compose.flush();
+  expect(backend.drafts.size).toBe(1);
+  expect(ui.isOpen()).toBe(false);
+});
+
+test("sendWarning: a mentioned file that isn't attached, then a missing subject", () => {
+  expect(sendWarning("Report", "Please see the attached report", 0)?.title).toBe("Send without an attachment?");
+  expect(sendWarning("Informe", "Te envío el informe adjunto", 0)?.title).toBe("Send without an attachment?");
+  expect(sendWarning("Report", "Please see the attached report", 1)).toBeNull();
+  expect(sendWarning("  ", "Hi", 0)?.title).toBe("Send without a subject?");
+  expect(sendWarning("Lunch", "Detached house for sale? Shall we meet?", 0)).toBeNull();
+});
+
+test("Check before sending asks first, and going back keeps the email open", async () => {
+  const { backend, ui, compose } = setup();
+  const asked: string[] = [];
+  let answer = false;
+  ui.view.confirm = async (title) => (asked.push(title), answer);
+  ui.view.read = () => ({ fields: { to: "ben@example.net", subject: "" }, text: "Hi", html: "Hi", written: 2, own: "Hi" });
+  await compose.write();
+  await compose.send();
+  expect(asked).toEqual(["Send without a subject?"]);
+  expect(backend.of("send")).toHaveLength(0);
+  expect(ui.isOpen()).toBe(true);
+
+  answer = true;
+  await compose.send();
+  expect(backend.of("send")).toHaveLength(1);
+
+  settings.composer.checkBeforeSend = false;
+  await compose.write();
+  await compose.send();
+  settings.composer.checkBeforeSend = true;
+  expect(asked).toHaveLength(2);
+  expect(backend.of("send")).toHaveLength(2);
+});
+
+test("a reopened draft is the message flagged as a draft, even when a reply came in after it", async () => {
+  const { backend, ui, compose } = setup(fakeMail({ threads: [{ id: "t9", account: ME } as never] }));
+  backend.threads.set("t9", [
+    message({ id: "m1", message_id: "<m1@example.net>" }),
+    message({ id: "d", sender: ME, recipients: "ben@example.net", subject: "Re: Lunch", text: "My reply", draft: true }),
+    message({ id: "m2", message_id: "<m2@example.net>", text: "Also, Thursday?" }),
+  ]);
+  await compose.openDraft("t9", () => {});
+  expect(ui.shown[0].fields.body).toContain("My reply");
+  expect(compose.state?.context?.in_reply_to).toBe("<m1@example.net>");
+});
+
+test("Reply answers the newest sent or received email, not the user's own draft", async () => {
+  const mail = fakeMail({
+    selected: "t1",
+    threads: [{ id: "t1", account: ME } as never],
+    messages: [message(), message({ id: "d", sender: ME, recipients: "zed@example.net", draft: true })],
+  });
+  const { ui, compose } = setup(mail);
+  await compose.reply("reply");
+  expect(ui.shown[0].fields.to).toBe("Ben Ito <ben@example.net>");
+});
+
+test("editing a scheduled email leaves it scheduled when the open draft can't be closed", async () => {
+  const row = { id: 7, account: ME, draft_id: "d7", send_at: Date.now() + 86_400_000, sending: false, error: null, draft: {}, ui: { fields: {}, opts: {} } };
+  const { backend, ui, compose } = setup(fakeMail({ scheduledRows: new Map([["s7", row as unknown as Scheduled]]) }));
+  await compose.write();
+  backend.failing.add("save_draft");
+  ui.type({ to: "ben@example.net", body: "Unsaved" });
+  compose.touch();
+  await compose.editScheduled("s7");
+  expect(backend.of("take_scheduled")).toHaveLength(0);
+  expect(ui.shown.at(-1)?.fields.body).toBe("Unsaved");
+});
+
+test("⌘Z takes back a send in its Undo countdown, until it's due", async () => {
+  settings.composer.undoSendSeconds = 5;
+  const { backend, ui, compose } = setup();
+  await compose.write();
+  ui.type({ to: "ben@example.net", subject: "Oops", body: "Wrong person" });
+  await compose.send();
+  expect(compose.undoSend()).toBe(true);
+  await flush();
+  expect(backend.scheduled.size).toBe(0);
+  expect(ui.isOpen()).toBe(true);
+  expect(compose.undoSend()).toBe(false);
+});
+
+test("closing the composer mid-send doesn't save a second copy of the draft", async () => {
+  const { backend, ui, compose } = setup();
+  await compose.write();
+  ui.type({ to: "ben@example.net", subject: "Hi", body: "Sending now" });
+  compose.touch();
+  backend.delays.set("send", 20);
+  const sending = compose.send();
+  await flush();
+  await compose.close();
+  await sending;
+  expect(backend.of("save_draft")).toHaveLength(0);
+  expect(backend.of("send")).toHaveLength(1);
+  expect(ui.isOpen()).toBe(false);
 });

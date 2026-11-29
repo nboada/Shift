@@ -65,17 +65,18 @@ pub fn spawn_checks(app: &AppHandle) {
         let mut announced = None;
         loop {
             match check(&app).await {
-                Ok(Some(update)) if auto_install(&app) => {
-                    match update.download_and_install(|_, _| {}, || {}).await {
-                        Ok(()) => {
-                            app.state::<Updates>().found.lock().await.take();
-                            let _ = app.emit("update-ready", &update.version);
-                            return;
-                        }
-                        Err(e) => eprintln!("update install failed: {e:#}"),
-                    }
-                }
                 Ok(Some(update)) => {
+                    if auto_install(&app) {
+                        match update.download_and_install(|_, _| {}, || {}).await {
+                            Ok(()) => {
+                                app.state::<Updates>().found.lock().await.take();
+                                let _ = app.emit("update-ready", &update.version);
+                                return;
+                            }
+                            // Offered instead, so a release that won't install in the background isn't missed.
+                            Err(e) => eprintln!("update install failed: {e:#}"),
+                        }
+                    }
                     if announced.as_ref() != Some(&update.version) {
                         let _ = app.emit("update-available", Available::of(&update, launch));
                         announced = Some(update.version);

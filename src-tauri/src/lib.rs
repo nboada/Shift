@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Listener, Manager};
 
 /// One signed-in account: its own local mail database, access token and sync lock.
 struct Account {
@@ -33,6 +33,7 @@ struct Account {
     db: Mutex<Connection>,
     token: tokio::sync::Mutex<Option<auth::Token>>,
     syncing: tokio::sync::Mutex<()>,
+    paging: tokio::sync::Mutex<()>,
     /// Held while due scheduled emails go out, so overlapping syncs can't send the same one twice.
     sending: tokio::sync::Mutex<()>,
     /// Held while auto-label runs, which happens beside the sync rather than inside it.
@@ -54,10 +55,19 @@ impl Account {
             db: Mutex::new(conn),
             token: Default::default(),
             syncing: Default::default(),
+            paging: Default::default(),
             sending: Default::default(),
             labeling: Default::default(),
             changes: Default::default(),
         })
+    }
+
+    fn cache_path(&self) -> anyhow::Result<PathBuf> {
+        self.db()
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("This account has no on-disk cache"))
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -155,9 +165,31 @@ type R<T> = Result<T, Error>;
 
 const CHANGED: &str = "mail-changed";
 
-/// accounts/<email>.sqlite3, with anything unusual in the address replaced so it's a safe filename.
+/// The prefix keeps new cache names separate from the legacy address-based names.
 fn db_path(dir: &Path, email: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let email = email.to_lowercase();
+    let digest = Sha256::digest(email.as_bytes());
+    let key: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    // The readable part names the account when its file is damaged; the hash keeps similar addresses apart.
     let safe: String = email
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "@.-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    dir.join("accounts").join(format!("{safe}~{key}.sqlite3"))
+}
+
+/// Where an account that isn't loaded gets its cache. An older address-named file that didn't open at launch (busy or
+/// unreadable, not damaged) is reused rather than shadowed by a new file, which would load as a second copy next time.
+fn new_account_path(dir: &Path, email: &str) -> anyhow::Result<PathBuf> {
+    use anyhow::Context;
+    let legacy_name: String = email
         .to_lowercase()
         .chars()
         .map(|c| {
@@ -168,7 +200,31 @@ fn db_path(dir: &Path, email: &str) -> PathBuf {
             }
         })
         .collect();
-    dir.join("accounts").join(format!("{safe}.sqlite3"))
+    let legacy = dir.join("accounts").join(format!("{legacy_name}.sqlite3"));
+    if !legacy.exists() {
+        return Ok(db_path(dir, email));
+    }
+    let owner = db::open(&legacy)
+        .and_then(|c| db::get_meta(&c, "email"))
+        .with_context(|| format!("Shift couldn't open the mail it already keeps for {email}. Quit Shift and try again"))?;
+    Ok(match owner {
+        Some(owner) if !owner.eq_ignore_ascii_case(email) => db_path(dir, email),
+        _ => legacy,
+    })
+}
+
+fn storage_dir(dir: PathBuf, demo: bool) -> anyhow::Result<PathBuf> {
+    let dir = if demo {
+        dir.with_added_extension("demo")
+    } else {
+        let old = dir.with_file_name("com.nicboada.mail");
+        if !dir.exists() && old.is_dir() {
+            std::fs::rename(old, &dir)?;
+        }
+        dir
+    };
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 /// Opens every account database in accounts/, oldest first. Files without an account email are skipped. One that
@@ -203,12 +259,8 @@ fn load_accounts(dir: &Path) -> anyhow::Result<(Vec<Arc<Account>>, Vec<String>)>
                             }
                         }
                     }
-                    broken.push(
-                        path.file_stem()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
+                    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                    broken.push(stem.split('~').next().unwrap_or_default().to_owned());
                 }
             }
         }
@@ -227,6 +279,9 @@ fn migrate_single_account(dir: &Path) -> anyhow::Result<()> {
     match email {
         Some(email) => {
             let new = db_path(dir, &email);
+            if new.exists() {
+                anyhow::bail!("An account cache already exists for {email}");
+            }
             for suffix in ["", "-wal", "-shm"] {
                 let from = PathBuf::from(format!("{}{suffix}", old.display()));
                 if from.exists() {
@@ -238,6 +293,32 @@ fn migrate_single_account(dir: &Path) -> anyhow::Result<()> {
         None => std::fs::remove_file(&old)?,
     }
     Ok(())
+}
+
+/// Undoes local changes Gmail didn't take: the threads are fetched as Gmail has them, and those that can't be
+/// (offline, or no token) wait in the backfill queue, so the cache never keeps a change Gmail never saw.
+async fn restore_threads(app: &AppHandle, a: &Account, g: Option<&Gmail<'_>>, ids: Vec<String>) {
+    let failed: Vec<String> = match g {
+        Some(g) => {
+            let jobs = ids
+                .into_iter()
+                .map(|id| {
+                    let full = db::is_full(&a.db(), &id);
+                    (id, full)
+                })
+                .collect();
+            fetch(app, a, g, jobs)
+                .await
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        }
+        None => ids,
+    };
+    if !failed.is_empty() {
+        let _ = enqueue(a, failed);
+    }
+    let _ = app.emit(CHANGED, ());
 }
 
 /// Fetches every thread, then reports the first failure so the caller doesn't advance the history cursor past it.
@@ -283,9 +364,10 @@ async fn prefetch_bodies(
 const METADATA_COST: i64 = 40;
 const FULL_COST: i64 = 120;
 
-/// Quota units one sync tick may spend on background fetching, scaled to how often ticks run.
+/// Quota units one sync tick may spend on background fetching, scaled to how often ticks run, but never more than a
+/// minute's worth: a tick spends its budget within seconds, and Gmail's limit is per minute.
 fn tick_budget(interval_secs: u64) -> i64 {
-    6000 * 6 / 10 * interval_secs as i64 / 60
+    6000 * 6 / 10 * interval_secs.min(60) as i64 / 60
 }
 
 /// Fetches threads 4 at a time; returns the ones that failed, with why.
@@ -301,8 +383,6 @@ async fn fetch(
     let (mut done, mut failed) = (0, Vec::new());
     while let Some((res, id, full)) = stream.next().await {
         let r = match res {
-            // Gmail doesn't have this thread's queued changes yet; its copy would undo them on screen.
-            Ok(_) if db::has_pending(&a.db(), &id) => Ok(()),
             Ok(t) => db::upsert_thread(&mut a.db(), &t, full),
             Err(e) if gmail::is_not_found(&e) => db::delete_thread(&a.db(), &id),
             Err(e) => Err(e),
@@ -391,8 +471,9 @@ fn notify_new_mail(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
         };
         let mail = db::new_mail(&c, since)?;
         // Advanced past filtered-out mail too, so turning "only people" off later doesn't replay it.
+        // Never past now: one email dated in the future would otherwise silence every notification until then.
         if let Some(latest) = mail.iter().map(|m| m.date).max() {
-            db::set_meta(&c, "notified_at", &latest.to_string())?;
+            db::set_meta(&c, "notified_at", &latest.min(now_ms()).to_string())?;
         }
         mail
     };
@@ -525,6 +606,7 @@ async fn load_more(
         if a.imap.is_some() {
             continue;
         }
+        let _paging = a.paging.lock().await;
         let mut page = match db::get_meta(&a.db(), &key)? {
             Some(t) if t == "done" => continue,
             Some(t) => t,
@@ -541,14 +623,14 @@ async fn load_more(
             let (ids, next) = g.thread_page(q, label.as_deref(), &page).await?;
             {
                 let c = a.db();
-                fresh.extend(
-                    ids.into_iter()
-                        .filter(|id| !db::has_thread(&c, id).unwrap_or(true)),
-                );
-                db::set_meta(&c, &key, next.as_deref().unwrap_or("done"))?;
+                for id in ids {
+                    if !db::has_thread(&c, &id)? {
+                        fresh.push(id);
+                    }
+                }
             }
-            page = next.clone().unwrap_or_default();
-            if next.is_none() || !fresh.is_empty() {
+            page = next.unwrap_or_default();
+            if page.is_empty() || !fresh.is_empty() {
                 break;
             }
         }
@@ -561,12 +643,22 @@ async fn load_more(
             fresh.into_iter().map(|id| (id, false)).collect(),
         )
         .await;
-        if let Some((_, e)) = failed.into_iter().next() {
-            return Err(e.into());
-        }
+        finish_older_page(&a.db(), &key, &page, failed)?;
     }
     let _ = app.emit(CHANGED, ());
     Ok((added, more))
+}
+
+fn finish_older_page(
+    conn: &Connection,
+    key: &str,
+    next: &str,
+    failures: Vec<(String, anyhow::Error)>,
+) -> anyhow::Result<()> {
+    if let Some((_, error)) = failures.into_iter().next() {
+        return Err(error);
+    }
+    db::set_meta(conn, key, if next.is_empty() { "done" } else { next })
 }
 
 /// Adds threads to the end of the backfill queue, skipping ones already in it.
@@ -576,8 +668,10 @@ fn enqueue(a: &Account, ids: Vec<String>) -> anyhow::Result<()> {
         .map(|j| serde_json::from_str(&j))
         .transpose()?
         .unwrap_or_default();
+    // A set, not `queue.contains`: a big history burst onto a long queue was quadratic.
+    let mut queued: std::collections::HashSet<String> = queue.iter().cloned().collect();
     for id in ids {
-        if !queue.contains(&id) {
+        if queued.insert(id.clone()) {
             queue.push(id);
         }
     }
@@ -585,7 +679,22 @@ fn enqueue(a: &Account, ids: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Returns how many it took and the quota units that cost; at least one thread a tick, so the queue always moves.
+fn budgeted_fetches(conn: &Connection, ids: &[String], budget: i64) -> (Vec<(String, bool)>, i64) {
+    let mut jobs: Vec<(String, bool)> = Vec::new();
+    let mut spent = 0;
+    for id in ids {
+        let full = db::is_full(conn, id);
+        let cost = if full { FULL_COST } else { METADATA_COST };
+        if spent + cost > budget {
+            break;
+        }
+        spent += cost;
+        jobs.push((id.clone(), full));
+    }
+    (jobs, spent)
+}
+
+/// Returns the number of queued threads attempted and their quota cost.
 async fn backfill(
     app: &AppHandle,
     a: &Account,
@@ -596,31 +705,29 @@ async fn backfill(
         Some(json) => serde_json::from_str(&json)?,
         None => return Ok((0, 0)),
     };
-    let mut jobs: Vec<(String, bool)> = Vec::new();
-    let mut spent = 0;
-    for id in &queue {
-        let full = db::is_full(&a.db(), id);
-        let cost = if full { FULL_COST } else { METADATA_COST };
-        if !jobs.is_empty() && spent + cost > budget {
-            break;
-        }
-        spent += cost;
-        jobs.push((id.clone(), full));
-    }
+    let (jobs, spent) = budgeted_fetches(&a.db(), &queue, budget);
     let take = jobs.len();
     // shortcut: the whole remaining queue is re-serialised to `meta` every tick, fine for a few hundred thousand ids;
     // move it to its own table if huge mailboxes make the first sync slow.
     let rest = &queue[take..];
     let failed = fetch(app, a, g, jobs).await;
+    let fetched = take - failed.len();
     let mut next: Vec<String> = rest.to_vec();
-    next.extend(failed.into_iter().map(|(id, _)| id));
+    // Only what may work later goes back in the queue: a thread Gmail refuses (or that won't parse) would otherwise
+    // come round forever, holding body prefetch back.
+    next.extend(
+        failed
+            .into_iter()
+            .filter(|(_, e)| gmail::is_transient(e))
+            .map(|(id, _)| id),
+    );
     let c = a.db();
     if next.is_empty() {
         db::delete_meta(&c, "backfill")?;
     } else {
         db::set_meta(&c, "backfill", &serde_json::to_string(&next)?)?;
     }
-    Ok((take, spent))
+    Ok((fetched, spent))
 }
 
 async fn sync_account(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
@@ -649,18 +756,24 @@ async fn sync_account(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
                 changed = !ids.is_empty();
                 // A burst (a day offline, a bulk action elsewhere) is fetched over several ticks: what doesn't fit
                 // this tick's budget joins the backfill queue, which already persists and retries.
-                let fits = (budget / METADATA_COST).max(1) as usize;
-                if ids.len() > fits {
-                    enqueue(a, ids.split_off(fits))?;
+                let (jobs, cost) = budgeted_fetches(&a.db(), &ids, budget);
+                if jobs.len() < ids.len() {
+                    enqueue(a, ids.split_off(jobs.len()))?;
                 }
-                budget -= ids.len() as i64 * METADATA_COST;
+                budget -= cost;
                 let before = {
                     let c = a.db();
                     ids.iter()
                         .map(|id| db::thread_date(&c, id))
                         .collect::<anyhow::Result<Vec<_>>>()?
                 };
-                fetch_threads(app, a, &g, ids.clone()).await?;
+                let mut failed = fetch(app, a, &g, jobs).await;
+                // An expired token: refresh it and replay this history (sync_all). Anything else that failed is
+                // fetched again from the backfill queue, so one bad thread can't hold the cursor back every tick.
+                if let Some(i) = failed.iter().position(|(_, e)| gmail::is_unauthorized(e)) {
+                    return Err(failed.swap_remove(i).1);
+                }
+                enqueue(a, failed.into_iter().map(|(id, _)| id).collect())?;
                 db::set_meta(&a.db(), "history_id", &new_id)?;
                 let grew: Vec<String> = {
                     let c = a.db();
@@ -763,6 +876,7 @@ async fn sync_all(app: &AppHandle) {
             result = sync_account(app, a).await;
         }
         if let Err(e) = result {
+            eprintln!("{} sync: {e:#}", a.email);
             let _ = app.emit("sync-error", format!("{}: {e:#}", a.email));
         }
     }))
@@ -1033,7 +1147,13 @@ async fn auto_label(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
             return Ok(());
         };
         // Read or not: opening an email from its notification before this runs shouldn't keep it unlabelled.
-        db::inbox_mail(&c, since, false)?
+        {
+            // Like new_mail: the watermark stops at now, so future-dated mail would be sent to the AI on every run.
+            let now = now_ms();
+            let mut mail = db::inbox_mail(&c, since, false)?;
+            mail.retain(|m| m.date <= now);
+            mail
+        }
     };
     if mail.is_empty() {
         return Ok(());
@@ -1042,7 +1162,12 @@ async fn auto_label(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
     // burst of mail is labelled in full and a failure retries from the batch that failed.
     for batch in mail.chunks(40) {
         apply_label_rules(app, a, batch).await?;
-        let done = batch.iter().map(|m| m.date).max().unwrap_or_default();
+        let done = batch
+            .iter()
+            .map(|m| m.date)
+            .max()
+            .unwrap_or_default()
+            .min(now_ms());
         db::set_meta(&a.db(), "ai_labeled_at", &done.to_string())?;
     }
     Ok(())
@@ -1278,7 +1403,7 @@ fn open_at_login(app: AppHandle) -> R<bool> {
 #[tauri::command(async)]
 fn set_open_at_login(app: AppHandle, enabled: bool) -> R<()> {
     // A dev build would register target/debug/app as the login item.
-    if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) || app.state::<State>().demo {
         return Err(anyhow::anyhow!(
             "Open at login works in the installed app, not in a dev build"
         )
@@ -1356,9 +1481,17 @@ fn status(s: tauri::State<State>) -> Status {
     }
 }
 
+fn require_live_account(demo: bool) -> anyhow::Result<()> {
+    if demo {
+        anyhow::bail!("Account setup is unavailable in the demo");
+    }
+    Ok(())
+}
+
 /// Browser sign-in for a new (or re-authorised) Google account; returns its address.
 #[tauri::command]
 async fn add_account(app: AppHandle, s: tauri::State<'_, State>) -> R<String> {
+    require_live_account(s.demo)?;
     #[cfg(not(target_os = "ios"))]
     let (token, refresh) = auth::sign_in(&s.http, |url| {
         Ok(tauri_plugin_opener::open_url(url, None::<&str>)?)
@@ -1385,11 +1518,19 @@ async fn add_account(app: AppHandle, s: tauri::State<'_, State>) -> R<String> {
     }
     .profile()
     .await?;
+    // Its Keychain item holds that account's IMAP password: the Google token would overwrite it and then be sent to
+    // the mail server as the password.
+    if s.account(&email).is_ok_and(|a| a.imap.is_some()) {
+        return Err(anyhow::anyhow!(
+            "{email} is already here as an IMAP account. Sign it out in Settings → Accounts first to use it with Google."
+        )
+        .into());
+    }
     auth::store_refresh(&email, &refresh)?;
     let account = match s.account(&email) {
         Ok(existing) => existing, // signing in again to an account that's already here just refreshes its login
         Err(_) => {
-            let conn = db::open(&db_path(&s.dir, &email))?;
+            let conn = db::open(&new_account_path(&s.dir, &email)?)?;
             db::set_meta(&conn, "email", &email)?;
             let a = Account::new(email.clone(), conn);
             s.accounts
@@ -1406,7 +1547,8 @@ async fn add_account(app: AppHandle, s: tauri::State<'_, State>) -> R<String> {
 
 /// Server settings to prefill the IMAP sign-in form with.
 #[tauri::command]
-async fn guess_imap(email: String) -> R<imap::Config> {
+async fn guess_imap(s: tauri::State<'_, State>, email: String) -> R<imap::Config> {
+    require_live_account(s.demo)?;
     Ok(imap::guess(email.trim()).await?)
 }
 
@@ -1419,13 +1561,18 @@ async fn add_imap_account(
     password: String,
     config: imap::Config,
 ) -> R<String> {
+    require_live_account(s.demo)?;
     let email = email.trim().to_lowercase();
     imap::check(&config, &password).await?;
-    if s.account(&email).is_ok_and(|a| a.imap.is_none()) {
-        return Err(anyhow::anyhow!("{email} is already signed in with Google").into());
-    }
+    let path = match s.account(&email) {
+        Ok(a) if a.imap.is_none() => {
+            return Err(anyhow::anyhow!("{email} is already signed in with Google").into());
+        }
+        Ok(a) => a.cache_path()?,
+        Err(_) => new_account_path(&s.dir, &email)?,
+    };
     auth::store_refresh(&email, &password)?;
-    let conn = db::open(&db_path(&s.dir, &email))?;
+    let conn = db::open(&path)?;
     db::set_meta(&conn, "email", &email)?;
     db::set_meta(&conn, "imap", &serde_json::to_string(&config)?)?;
     let a = Account::new(email.clone(), conn);
@@ -1453,10 +1600,12 @@ async fn sign_out(s: tauri::State<'_, State>, account: String) -> R<()> {
     if !s.demo && a.imap.is_none() {
         auth::revoke(&s.http, &a.email).await;
     }
-    auth::forget(&a.email);
+    if !s.demo {
+        auth::forget(&a.email);
+    }
     db::wipe(&a.db())?;
     if !s.demo {
-        let path = db_path(&s.dir, &a.email);
+        let path = a.cache_path()?;
         drop(a);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
@@ -1502,6 +1651,7 @@ fn labels(s: tauri::State<State>, accounts: Option<Vec<String>>) -> R<Vec<db::La
 fn merged_threads(
     s: &State,
     accounts: Option<&[String]>,
+    limit: u32,
     query: impl Fn(&Connection) -> anyhow::Result<Vec<db::ThreadRow>>,
 ) -> anyhow::Result<Vec<db::ThreadRow>> {
     let mut rows = Vec::new();
@@ -1511,7 +1661,7 @@ fn merged_threads(
         rows.extend(found);
     }
     rows.sort_by_key(|t| std::cmp::Reverse(t.date));
-    rows.truncate(1000);
+    rows.truncate(limit as usize);
     Ok(rows)
 }
 
@@ -1519,15 +1669,22 @@ fn merged_threads(
 fn threads(
     s: tauri::State<State>,
     label: Option<String>,
+    limit: Option<u32>,
     accounts: Option<Vec<String>>,
 ) -> R<Vec<db::ThreadRow>> {
-    Ok(merged_threads(&s, accounts.as_deref(), |c| match &label {
-        None => db::threads(c, None),
-        Some(l) => match resolve_label(c, l)? {
-            Some(id) => db::threads(c, Some(&id)),
-            None => Ok(Vec::new()),
+    let limit = limit.unwrap_or(1000);
+    Ok(merged_threads(
+        &s,
+        accounts.as_deref(),
+        limit,
+        |c| match &label {
+            None => db::threads_up_to(c, None, limit),
+            Some(l) => match resolve_label(c, l)? {
+                Some(id) => db::threads_up_to(c, Some(&id), limit),
+                None => Ok(Vec::new()),
+            },
         },
-    })?)
+    )?)
 }
 
 /// This account's id for `label`: a merged `name:<name>` label is its label of that name, `None` when it has none.
@@ -1579,7 +1736,13 @@ async fn mark_all_read(
             }
             continue;
         }
-        let token = a.access_token(&s.http).await?;
+        let token = match a.access_token(&s.http).await {
+            Ok(t) => t,
+            Err(e) => {
+                restore_threads(&app, &a, None, ids).await;
+                return Err(e.into());
+            }
+        };
         let g = Gmail {
             http: &s.http,
             token: &token,
@@ -1597,15 +1760,14 @@ async fn mark_all_read(
         }
         .await;
         if let Err(e) = remote {
-            let _ = fetch_threads(&app, &a, &g, ids).await;
-            let _ = app.emit(CHANGED, ());
+            restore_threads(&app, &a, Some(&g), ids).await;
             return Err(e.into());
         }
     }
     Ok(())
 }
 
-/// Permanently deletes everything in Trash or Spam. Local first; if Gmail fails, the threads are fetched back.
+/// Empties Trash or Spam on the server before removing its cached copies.
 #[tauri::command]
 async fn empty_mailbox(
     app: AppHandle,
@@ -1616,17 +1778,13 @@ async fn empty_mailbox(
     if label != "TRASH" && label != "SPAM" {
         return Err(anyhow::anyhow!("Only Trash and Spam can be emptied").into());
     }
-    let mut removed = Vec::new();
     for a in s.scope(accounts.as_deref())? {
-        let ids: Vec<String> = db::thread_ids(&a.db(), &label)?;
-        db::delete_threads(&mut a.db(), &ids)?;
-        removed.push((a, ids));
-    }
-    let _ = app.emit(CHANGED, ());
-    if s.demo {
-        return Ok(());
-    }
-    for (a, ids) in removed {
+        let ids = db::thread_ids(&a.db(), &label)?;
+        if s.demo {
+            db::forget_binned(&mut a.db(), &ids, &label, true)?;
+            let _ = app.emit(CHANGED, ());
+            continue;
+        }
         if let Some(cfg) = &a.imap {
             let remote = async {
                 let mut session = imap_session(&a, cfg).await?;
@@ -1637,6 +1795,7 @@ async fn empty_mailbox(
                 refresh_imap(&app, &a, &ids);
                 return Err(e.into());
             }
+            let _ = app.emit(CHANGED, ());
             continue;
         }
         let token = a.access_token(&s.http).await?;
@@ -1662,12 +1821,13 @@ async fn empty_mailbox(
             }
             return Err(e.into());
         }
+        db::forget_binned(&mut a.db(), &ids, &label, false)?;
+        let _ = app.emit(CHANGED, ());
     }
     Ok(())
 }
 
-/// Permanently deletes the trashed messages of `ids` (Delete inside Trash). Local first: a conversation that's all in
-/// Trash leaves the cache, one with messages elsewhere just leaves Trash; if Gmail fails, the threads are fetched back.
+/// Permanently deletes the trashed messages of the selected conversations.
 #[tauri::command]
 async fn delete_forever(
     app: AppHandle,
@@ -1676,11 +1836,9 @@ async fn delete_forever(
     ids: Vec<String>,
 ) -> R<()> {
     let a = s.account(&account)?;
-    for id in &ids {
-        db::forget_trash(&a.db(), id)?;
-    }
-    let _ = app.emit(CHANGED, ());
     if s.demo {
+        db::forget_binned(&mut a.db(), &ids, "TRASH", true)?;
+        let _ = app.emit(CHANGED, ());
         return Ok(());
     }
     if let Some(cfg) = &a.imap {
@@ -1696,6 +1854,7 @@ async fn delete_forever(
             refresh_imap(&app, &a, &ids);
             return Err(e.into());
         }
+        let _ = app.emit(CHANGED, ());
         return Ok(());
     }
     let token = a.access_token(&s.http).await?;
@@ -1716,6 +1875,8 @@ async fn delete_forever(
         }
         return Err(e.into());
     }
+    db::forget_binned(&mut a.db(), &ids, "TRASH", false)?;
+    let _ = app.emit(CHANGED, ());
     Ok(())
 }
 
@@ -1723,7 +1884,12 @@ async fn delete_forever(
 async fn delete_trashed(g: &Gmail<'_>, threads: &[String]) -> anyhow::Result<()> {
     let mut msgs = Vec::new();
     for id in threads {
-        let t = g.thread(id, false).await?;
+        // Already gone (purged, or deleted on another device): nothing left to delete there.
+        let t = match g.thread(id, false).await {
+            Ok(t) => t,
+            Err(e) if gmail::is_not_found(&e) => continue,
+            Err(e) => return Err(e),
+        };
         msgs.extend(
             t.messages
                 .into_iter()
@@ -1903,7 +2069,7 @@ async fn delete_label(
 #[tauri::command]
 async fn thread(s: tauri::State<'_, State>, account: String, id: String) -> R<Vec<db::MessageRow>> {
     let a = s.account(&account)?;
-    if db::is_full(&a.db(), &id) {
+    if s.demo || db::is_full(&a.db(), &id) {
         return Ok(db::messages(&a.db(), &id)?);
     }
     let token = a.access_token(&s.http).await?;
@@ -1928,14 +2094,7 @@ async fn modify(
     remove: Vec<String>,
     trash: bool,
 ) -> R<()> {
-    let a = s.account(&account)?;
-    let _order = a.changes.lock().await;
-    db::change_labels(&mut a.db(), &id, &add, &remove)?;
-    let _ = app.emit(CHANGED, ());
-    if s.demo {
-        return Ok(());
-    }
-    Ok(push_change(&app, &s, &a, &id, &add, &remove, trash).await?)
+    modify_many(app, s, account, vec![id], add, remove, trash).await
 }
 
 /// Sends one thread's local change to Gmail. Offline (or behind a change still waiting) it waits in `pending_ops`
@@ -1952,6 +2111,23 @@ async fn push_change(
     let Some(seq) = queue_change(a, id, add, remove, trash)? else {
         return Ok(());
     };
+    push_queued(app, s, a, id, seq, add, remove, trash).await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the same label operation also needs its durable sequence number"
+)]
+async fn push_queued(
+    app: &AppHandle,
+    s: &State,
+    a: &Account,
+    id: &str,
+    seq: i64,
+    add: &[String],
+    remove: &[String],
+    trash: bool,
+) -> anyhow::Result<()> {
     if let Some(cfg) = &a.imap {
         return push_imap(app, a, cfg, &[(seq, id.to_string())], add, remove, trash).await;
     }
@@ -2090,43 +2266,24 @@ async fn modify_many(
 ) -> R<()> {
     let a = s.account(&account)?;
     let _order = a.changes.lock().await;
-    for id in &ids {
-        db::change_labels(&mut a.db(), id, &add, &remove)?;
-    }
+    let jobs = db::stage_changes(&mut a.db(), &ids, &add, &remove, trash, s.demo)?;
     let _ = app.emit(CHANGED, ());
-    if s.demo {
+    if jobs.is_empty() {
         return Ok(());
     }
     if let Some(cfg) = &a.imap {
-        let mut jobs = Vec::new();
-        for id in ids {
-            if let Some(seq) = queue_change(&a, &id, &add, &remove, trash)? {
-                jobs.push((seq, id));
-            }
-        }
         return Ok(push_imap(&app, &a, cfg, &jobs, &add, &remove, trash).await?);
     }
-    let (waiting, now): (Vec<String>, Vec<String>) =
-        ids.into_iter().partition(|id| db::has_pending(&a.db(), id));
-    if trash || remove.iter().any(|l| l == "TRASH") || now.len() < 2 {
+    if trash || remove.iter().any(|l| l == "TRASH") || jobs.len() < 2 {
         let mut failed = None;
-        for id in waiting.iter().chain(&now) {
-            if let Err(e) = push_change(&app, &s, &a, id, &add, &remove, trash).await {
+        for (seq, id) in jobs {
+            if let Err(e) = push_queued(&app, &s, &a, &id, seq, &add, &remove, trash).await {
                 failed.get_or_insert(e);
             }
         }
         return failed.map_or(Ok(()), |e| Err(e.into()));
     }
-    for id in &waiting {
-        db::add_pending(&a.db(), id, &add, &remove, false)?;
-    }
-    // Queued before the batch goes out, as in `push_change`: a quit mid-request leaves them for the next sync.
-    let seqs = {
-        let c = a.db();
-        now.iter()
-            .map(|id| db::add_pending(&c, id, &add, &remove, false))
-            .collect::<anyhow::Result<Vec<i64>>>()?
-    };
+    let (seqs, now): (Vec<_>, Vec<_>) = jobs.into_iter().unzip();
     let done = || {
         let c = a.db();
         seqs.iter().try_for_each(|&seq| db::done_pending(&c, seq))
@@ -2216,7 +2373,7 @@ async fn search(
     accounts: Option<Vec<String>>,
 ) -> R<Vec<db::ThreadRow>> {
     if s.demo {
-        return Ok(merged_threads(&s, accounts.as_deref(), |c| {
+        return Ok(merged_threads(&s, accounts.as_deref(), 1000, |c| {
             db::search_local(c, &query)
         })?);
     }
@@ -2457,7 +2614,7 @@ async fn refresh_after_send(app: &AppHandle, a: &Account, draft: &Draft) {
 /// Sends through Gmail; a saved draft goes out with `drafts.send`, which also removes it from Drafts.
 async fn deliver(
     s: &State,
-    a: &Account,
+    a: &Arc<Account>,
     draft: &Draft,
     draft_id: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -2482,7 +2639,7 @@ async fn deliver(
 
 /// Sends over SMTP, then files a copy in Sent (IMAP servers don't) and deletes the draft it came from.
 async fn deliver_imap(
-    a: &Account,
+    a: &Arc<Account>,
     cfg: &imap::Config,
     draft: &Draft,
     draft_id: Option<&str>,
@@ -2495,20 +2652,25 @@ async fn deliver_imap(
         .collect();
     let password = auth::password(&a.email)?;
     imap::send(cfg, &password, &a.email, &to, &imap::without_bcc(&raw)).await?;
-    // The email is out: a failure filing it mustn't report the send as failed, which would invite sending it again.
-    let filed = async {
-        let mut s = imap::connect(cfg, &password).await?;
-        imap::append(&mut s, a, "SENT", "(\\Seen)", &raw).await?;
-        if let Some(id) = draft_id.filter(|id| !id.is_empty()) {
-            imap::remove_by_msgid(&mut s, a, "DRAFT", id).await?;
+    // The email is out, so this returns now and a scheduled send is marked done at once. Filing it takes a while with
+    // big files; a send still claimed when Shift quits goes out again at launch, and SMTP can't tell it's a repeat.
+    // A failure filing it mustn't report the send as failed either, which would invite sending it again.
+    let (a, cfg, draft_id) = (Arc::clone(a), cfg.clone(), draft_id.map(str::to_owned));
+    tauri::async_runtime::spawn(async move {
+        let filed = async {
+            let mut s = imap::connect(&cfg, &password).await?;
+            imap::append(&mut s, &a, "SENT", "(\\Seen)", &raw).await?;
+            if let Some(id) = draft_id.filter(|id| !id.is_empty()) {
+                imap::remove_by_msgid(&mut s, &a, "DRAFT", &id).await?;
+            }
+            let _ = s.logout().await;
+            anyhow::Ok(())
         }
-        let _ = s.logout().await;
-        anyhow::Ok(())
-    }
-    .await;
-    if let Err(e) = filed {
-        eprintln!("{}: sent, but couldn't file it in Sent: {e:#}", a.email);
-    }
+        .await;
+        if let Err(e) = filed {
+            eprintln!("{}: sent, but couldn't file it in Sent: {e:#}", a.email);
+        }
+    });
     Ok(())
 }
 
@@ -2580,7 +2742,7 @@ fn schedule_send(
     }
     // Sending a saved draft is safe to retry (Gmail answers 404 once it's gone out); a raw send isn't, so a lost reply
     // could send it twice. The composer saves first; without a draft id that save failed.
-    if draft_id.is_none() {
+    if draft_id.as_deref().is_none_or(str::is_empty) {
         return Err(anyhow::anyhow!(
             "Couldn't save it to Drafts first, so it isn't scheduled. Check your connection and try again"
         )
@@ -2619,12 +2781,7 @@ async fn find_draft(
         http: &s.http,
         token: &token,
     };
-    let Some(d) = g
-        .drafts()
-        .await?
-        .into_iter()
-        .find(|d| d.message.thread_id == thread)
-    else {
+    let Some(d) = g.draft_in_thread(&thread).await? else {
         return Ok(None);
     };
     let bcc = g.draft_bcc(&d.id).await?;
@@ -2661,16 +2818,14 @@ fn take_scheduled(s: tauri::State<State>, account: String, id: i64) -> R<serde_j
 fn scheduled(s: tauri::State<State>, accounts: Option<Vec<String>>) -> R<Vec<db::ScheduledRow>> {
     let mut all = Vec::new();
     for a in s.scope(accounts.as_deref())? {
-        all.extend(db::scheduled(&a.db(), None)?.into_iter().map(|mut r| {
-            // Sent to the UI on every refresh, so without file contents (`scheduled_files`).
-            if let Some(d) = r.draft.as_object_mut() {
-                d.remove("attachments");
-            }
-            db::ScheduledRow {
-                account: a.email.clone(),
-                ..r
-            }
-        }));
+        all.extend(
+            db::scheduled(&a.db(), None)?
+                .into_iter()
+                .map(|r| db::ScheduledRow {
+                    account: a.email.clone(),
+                    ..r
+                }),
+        );
     }
     all.sort_by_key(|r| r.send_at);
     Ok(all)
@@ -2695,49 +2850,57 @@ fn reschedule(
 
 /// Sends what's due. A draft deleted or sent elsewhere (404) is dropped; other failures retry on the next tick.
 // shortcut: only sends while Shift is running; a server-side sender would be needed to send with the Mac off.
-async fn send_due(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
-    // Another sync is already sending; it re-reads the due rows itself, so nothing is skipped.
+async fn send_due(app: &AppHandle, a: &Arc<Account>) -> anyhow::Result<()> {
+    // Another sync is already sending; it reads the due rows again before letting go, so nothing is skipped.
     let Ok(_sending) = a.sending.try_lock() else {
         return Ok(());
     };
     let s = app.state::<State>();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_millis() as i64;
-    let due = db::scheduled(&a.db(), Some(now))?;
     // One email that fails (a bad address, a file too big) mustn't hold up the others: each is tried, and the first
     // error is reported once the rest have gone.
     let mut first_error = None;
-    for r in due {
-        // Claimed first: from here a cancel is refused instead of racing the send. Skipped if it was cancelled or
-        // moved later while earlier ones went out.
-        if !db::claim(&a.db(), r.id, now)? {
-            continue;
+    let mut tried = std::collections::HashSet::new();
+    // Again until nothing new is due: an Undo send that fell due while a big one uploaded goes now, not next tick.
+    loop {
+        let now = now_ms();
+        let due: Vec<_> = db::scheduled(&a.db(), Some(now))?
+            .into_iter()
+            .filter(|r| tried.insert(r.id))
+            .collect();
+        if due.is_empty() {
+            break;
         }
-        let _ = app.emit(CHANGED, ());
-        let draft = serde_json::from_value::<Draft>(r.draft);
-        let result = match &draft {
-            Ok(d) => deliver(&s, a, d, r.draft_id.as_deref()).await,
-            Err(e) => Err(anyhow::anyhow!("{e}")),
-        };
-        match result {
-            Ok(()) => {
-                db::finish_scheduled(&a.db(), r.id)?;
-                if let Ok(d) = &draft {
-                    refresh_after_send(app, a, d).await;
-                }
-                let _ = app.emit("scheduled-sent", ());
-            }
-            // The draft was sent or deleted elsewhere, or by an earlier attempt whose answer was lost.
-            Err(e) if gmail::is_not_found(&e) => db::finish_scheduled(&a.db(), r.id)?,
-            Err(e) => {
-                db::release(&a.db(), r.id, &format!("{e:#}"))?;
-                let _ = app.emit(CHANGED, ());
-                first_error.get_or_insert(e);
+        for r in due {
+            // Claimed first: from here a cancel is refused instead of racing the send. Skipped if it was cancelled or
+            // moved later while earlier ones went out.
+            if !db::claim(&a.db(), r.id, now)? {
                 continue;
             }
+            let _ = app.emit(CHANGED, ());
+            let draft = serde_json::from_value::<Draft>(r.draft);
+            let result = match &draft {
+                Ok(d) => deliver(&s, a, d, r.draft_id.as_deref()).await,
+                Err(e) => Err(anyhow::anyhow!("{e}")),
+            };
+            match result {
+                Ok(()) => {
+                    db::finish_scheduled(&a.db(), r.id)?;
+                    if let Ok(d) = &draft {
+                        refresh_after_send(app, a, d).await;
+                    }
+                    let _ = app.emit("scheduled-sent", ());
+                }
+                // The draft was sent or deleted elsewhere, or by an earlier attempt whose answer was lost.
+                Err(e) if gmail::is_not_found(&e) => db::finish_scheduled(&a.db(), r.id)?,
+                Err(e) => {
+                    db::release(&a.db(), r.id, &format!("{e:#}"))?;
+                    let _ = app.emit(CHANGED, ());
+                    first_error.get_or_insert(e);
+                    continue;
+                }
+            }
+            let _ = app.emit(CHANGED, ());
         }
-        let _ = app.emit(CHANGED, ());
     }
     first_error.map_or(Ok(()), Err)
 }
@@ -2865,11 +3028,16 @@ async fn attachment_data(
 }
 
 /// The attachment's name reduced to a plain file name, so it can't point outside the folder.
+fn is_format_char(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
 fn safe_filename(name: &str) -> String {
     let name: String = name
         .chars()
         .map(|c| {
-            if "/\\:".contains(c) || c.is_control() {
+            // Bidi overrides (U+202E…) and other format characters can make "gpj.exe" read as "exe.jpg".
+            if "/\\:".contains(c) || c.is_control() || is_format_char(c) {
                 '_'
             } else {
                 c
@@ -3060,7 +3228,7 @@ fn search_local(
     query: String,
     accounts: Option<Vec<String>>,
 ) -> R<Vec<db::ThreadRow>> {
-    Ok(merged_threads(&s, accounts.as_deref(), |c| {
+    Ok(merged_threads(&s, accounts.as_deref(), 1000, |c| {
         db::search_local(c, &query)
     })?)
 }
@@ -3094,17 +3262,19 @@ fn set_settings(s: tauri::State<State>, value: serde_json::Value) -> R<()> {
 }
 
 #[tauri::command(async)]
-fn set_ai_key(provider: String, key: String) -> R<()> {
+fn set_ai_key(s: tauri::State<State>, provider: String, key: String) -> R<()> {
+    demo_has_no_ai(&s)?;
     Ok(settings::set_ai_key(&provider, &key)?)
 }
 
 #[tauri::command(async)]
-fn has_ai_key(provider: String) -> bool {
-    settings::has_ai_key(&provider)
+fn has_ai_key(s: tauri::State<State>, provider: String) -> bool {
+    !s.demo && settings::has_ai_key(&provider)
 }
 
 #[tauri::command(async)]
-fn delete_ai_key(provider: String) -> R<()> {
+fn delete_ai_key(s: tauri::State<State>, provider: String) -> R<()> {
+    demo_has_no_ai(&s)?;
     Ok(settings::delete_ai_key(&provider)?)
 }
 
@@ -3147,14 +3317,8 @@ pub fn run() {
             {
                 window.show()?;
             }
-            let dir = app.path().app_data_dir()?;
-            // The app's identifier was com.nicboada.mail before it became au.com.talkk.shift: carry the mail cache
-            // and settings over once. Keychain logins aren't moved; they belonged to the previous OAuth client.
-            let old = dir.with_file_name("com.nicboada.mail");
-            if !dir.exists() && old.is_dir() {
-                std::fs::rename(&old, &dir)?;
-            }
-            std::fs::create_dir_all(&dir)?;
+            let demo = cfg!(feature = "demo") || std::env::var_os("SHIFT_DEMO").is_some();
+            let dir = storage_dir(app.path().app_data_dir()?, demo)?;
             // The account databases (cached mail) live under here, so only this user may open it.
             #[cfg(unix)]
             {
@@ -3167,7 +3331,7 @@ pub fn run() {
             allow_test_banner();
             // Rewrites a login item saved by 0.2.0 and earlier, which had no bundle id and showed as the developer's name.
             #[cfg(desktop)]
-            if !cfg!(debug_assertions)
+            if !demo && !cfg!(debug_assertions)
                 && let Ok(item) = login_item(app.handle())
                 && item.is_enabled().unwrap_or(false)
                 && !std::fs::read_to_string(format!(
@@ -3179,7 +3343,6 @@ pub fn run() {
             {
                 let _ = item.enable();
             }
-            let demo = cfg!(feature = "demo") || std::env::var_os("SHIFT_DEMO").is_some();
             let (accounts, broken) = if demo {
                 // Two in-memory demo accounts, fresh every launch.
                 let mut you = db::open(Path::new(":memory:"))?;
@@ -3198,18 +3361,6 @@ pub fn run() {
                 }
                 load_accounts(&dir)?
             };
-            // The demo keeps its own settings, starting from a copy of the real ones: both write the whole file on
-            // every change, so sharing it let a demo left open undo settings changed in the real app.
-            let dir = if demo {
-                let own = dir.join("demo");
-                std::fs::create_dir_all(&own)?;
-                if !settings::path(&own).exists() {
-                    let _ = std::fs::copy(settings::path(&dir), settings::path(&own));
-                }
-                own
-            } else {
-                dir
-            };
             app.manage(State {
                 demo,
                 broken,
@@ -3222,10 +3373,7 @@ pub fn run() {
                     .connect_timeout(Duration::from_secs(10))
                     .read_timeout(Duration::from_secs(60))
                     .build()?,
-                ai_http: reqwest::Client::builder()
-                    .connect_timeout(Duration::from_secs(10))
-                    .read_timeout(Duration::from_secs(300))
-                    .build()?,
+                ai_http: ai::client()?,
             });
             let s = app.state::<State>();
             let onboarded = settings::load(&s.dir)["onboarding"]["done"].as_bool() == Some(true);
@@ -3370,18 +3518,22 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
-            // ⌘Q (or Quit from the Dock): give the window a moment to save an open draft first. It answers with
-            // `quit_now`; the timer quits anyway if it doesn't. `code` is None only for a user quit, not app.exit().
+            // Let an unresponsive window quit, but give a responsive one time to save its draft.
             if let tauri::RunEvent::ExitRequested { code: None, api, .. } = &event
                 && !QUIT_READY.load(std::sync::atomic::Ordering::SeqCst)
             {
                 api.prevent_exit();
+                let (started, saving) = tokio::sync::oneshot::channel();
+                let listener = app.once("quit-save-started", move |_| {
+                    let _ = started.send(());
+                });
                 let _ = app.emit("before-quit", ());
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    QUIT_READY.store(true, std::sync::atomic::Ordering::SeqCst);
-                    app.exit(0);
+                    if tokio::time::timeout(Duration::from_secs(5), saving).await.is_err() {
+                        app.unlisten(listener);
+                        quit_now(app);
+                    }
                 });
             }
             // iOS suspends the app, sync loop included, while it's in the background: catch up on return.
@@ -3414,12 +3566,36 @@ fn quit_now(app: AppHandle) {
 mod tests {
 
     #[test]
+    fn a_failed_last_page_can_be_retried_from_its_saved_cursor() {
+        let c = db::open(Path::new(":memory:")).unwrap();
+        let key = "more:INBOX";
+        db::set_meta(&c, key, "older").unwrap();
+        assert!(
+            finish_older_page(&c, key, "", vec![("t".into(), anyhow::anyhow!("offline"))]).is_err()
+        );
+        assert_eq!(db::get_meta(&c, key).unwrap().as_deref(), Some("older"));
+        finish_older_page(&c, key, "", vec![]).unwrap();
+        assert_eq!(db::get_meta(&c, key).unwrap().as_deref(), Some("done"));
+    }
+    #[test]
     fn background_fetching_stays_under_gmails_quota() {
         // 6,000 units a minute per user; background work may use 60% of it at any interval.
-        for secs in [15, 30, 60, 300] {
+        for secs in [15, 30, 60] {
             let per_minute = tick_budget(secs) * 60 / secs as i64;
             assert_eq!(per_minute, 3600, "{secs}s interval");
         }
+        assert_eq!(tick_budget(900), tick_budget(60));
+        let db = db::open(Path::new(":memory:")).unwrap();
+        db.execute("INSERT INTO threads (id, subject, sender, snippet, date, count, full) VALUES ('f', '', '', '', 1, 1, 1)", []).unwrap();
+        let ids = vec!["f".to_owned(), "m".to_owned()];
+        assert_eq!(budgeted_fetches(&db, &ids, 0), (vec![], 0));
+        assert_eq!(
+            budgeted_fetches(&db, &ids, FULL_COST),
+            (vec![("f".into(), true)], FULL_COST)
+        );
+        // A longer interval doesn't spend several minutes' worth in one burst.
+        assert_eq!(tick_budget(300), 3600);
+        assert_eq!(tick_budget(3600), 3600);
         assert!(
             tick_budget(15) >= FULL_COST,
             "even the shortest tick can fetch one full thread"
@@ -3513,15 +3689,19 @@ mod tests {
 
     #[test]
     fn label_changes_stay_queued_until_gmail_answers() {
-        use std::time::Duration;
         let path = std::env::temp_dir().join(format!("shift-queue-{}.sqlite3", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let a = Account::new("me@example.com".into(), db::open(&path).unwrap());
         let archive = ["INBOX".to_string()];
         tauri::async_runtime::block_on(async {
-            let _fake = fake_gmail::start(|req, _| {
+            let received = Arc::new(tokio::sync::Notify::new());
+            let waiting = received.clone();
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            let hold = Mutex::new(hold);
+            let _fake = fake_gmail::start(move |req, _| {
                 if req.path.contains("/threads/slow/") {
-                    std::thread::sleep(Duration::from_millis(400));
+                    waiting.notify_one();
+                    let _ = hold.lock().unwrap().recv();
                 }
                 if req.path.contains("/threads/gone/") {
                     return (404, "{}".into());
@@ -3539,11 +3719,11 @@ mod tests {
             let seq = queue_change(&a, "slow", &[], &archive, false)
                 .unwrap()
                 .unwrap();
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), send("slow", seq))
-                    .await
-                    .is_err()
-            );
+            tokio::select! {
+                () = received.notified() => (),
+                result = send("slow", seq) => panic!("request finished before the fake replied: {result:?}"),
+            }
+            drop(release);
             assert!(db::has_pending(&a.db(), "slow"));
             // A later change to that thread waits behind it rather than going out first.
             assert_eq!(
@@ -3573,21 +3753,74 @@ mod tests {
     }
 
     #[test]
+    fn the_demo_starts_separately_from_legacy_mail_and_saved_preferences() {
+        let root = std::env::temp_dir().join(format!("shift-demo-{}", std::process::id()));
+        let old = root.join("com.nicboada.mail");
+        std::fs::create_dir_all(&old).unwrap();
+        settings::save(
+            &old,
+            &serde_json::json!({"composer":{"signature":"Fixture"}}),
+        )
+        .unwrap();
+        let app = root.join("au.com.talkk.shift");
+        let demo = storage_dir(app.clone(), true).unwrap();
+        assert!(!app.exists());
+        assert_eq!(settings::load(&demo), serde_json::json!({}));
+        assert!(require_live_account(true).is_err());
+        assert_eq!(
+            settings::load(&storage_dir(app, false).unwrap())["composer"]["signature"],
+            "Fixture"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn account_files_are_safe_and_migration_moves_the_old_database() {
         let dir = std::env::temp_dir().join(format!("shift-accounts-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("accounts")).unwrap();
-        assert!(
-            db_path(&dir, "Nic+Work@Example.com")
-                .ends_with("accounts/nic_work@example.com.sqlite3")
+        assert_ne!(
+            db_path(&dir, "nic+work@example.com"),
+            db_path(&dir, "nic_work@example.com")
+        );
+        assert_eq!(
+            db_path(&dir, "Nic@Example.com"),
+            db_path(&dir, "nic@example.com")
         );
         assert!(
-            db_path(&dir, "../../etc")
+            db_path(&dir, "nic+work@example.com")
                 .file_name()
                 .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with(".._.._etc")
+                .to_string_lossy()
+                .starts_with("nic_work@example.com~")
         );
+        assert_eq!(
+            db_path(&dir, "../../etc").parent(),
+            Some(dir.join("accounts").as_path())
+        );
+        let legacy = dir.join("accounts/nic_work@example.com.sqlite3");
+        let conn = db::open(&legacy).unwrap();
+        db::set_meta(&conn, "email", "nic+work@example.com").unwrap();
+        drop(conn);
+        let (existing, _) = load_accounts(&dir).unwrap();
+        assert_eq!(
+            existing[0].cache_path().unwrap(),
+            legacy.canonicalize().unwrap()
+        );
+        assert_ne!(
+            existing[0].cache_path().unwrap(),
+            db_path(&dir, "nic_work@example.com")
+        );
+        drop(existing);
+        // Signing in again while that file is set aside reuses it instead of adding a second copy of the account.
+        assert_eq!(
+            new_account_path(&dir, "nic+work@example.com").unwrap(),
+            legacy
+        );
+        assert_ne!(
+            new_account_path(&dir, "nic_work@example.com").unwrap(),
+            legacy
+        );
+        std::fs::remove_file(legacy).unwrap();
 
         let old = db::open(&dir.join("mail.sqlite3")).unwrap();
         db::set_meta(&old, "email", "me@x.com").unwrap();
@@ -3746,6 +3979,7 @@ mod tests {
         assert_eq!(safe_filename("../../etc/passwd"), "_.._etc_passwd");
         assert_eq!(safe_filename(".hidden"), "hidden");
         assert_eq!(safe_filename("  "), "attachment");
+        assert_eq!(safe_filename("invoice\u{202E}gpj.exe"), "invoice_gpj.exe");
         let dir = std::env::temp_dir().join(format!("shift-dl-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.pdf"), "x").unwrap();

@@ -2,6 +2,7 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 import type { Attachment } from "../attachments";
 import type { Invite } from "../invite";
+import { parseAddress, splitList } from "../recipients";
 import { formatWhen } from "../schedule";
 import { accountSettings, orderAccounts, settings } from "../settings";
 
@@ -115,9 +116,17 @@ export function createMailCore(
 
   /** Bumped on every list load, so a slow result (a search, another mailbox) can't land after the user moved on. */
   let loadSeq = 0;
+  let labelSeq = 0;
   let refreshQueued = false;
-  let loadingMore = false;
-  let loadMoreAfter = 0; // after a failure (offline), wait a minute rather than retry on every scroll
+  // Being deleted for good: the server goes first, so a refresh meanwhile would put these rows back for a moment.
+  const deleting = new Set<string>();
+  const emptying = new Set<string>();
+  const loadingMore = new Set<string>();
+  const listLimits = new Map<string, number>();
+  const pageKey = () =>
+    JSON.stringify([mail.mailbox, mail.scope ?? mail.accounts.filter((a) => accountSettings(a).unified)]);
+  const pageSize = 1000;
+  const loadMoreAfter = new Map<string, number>(); // after a failure (offline), wait a minute rather than retry on every scroll
   const noMore = new Set<string>();
   /** Messages of the open email and its neighbours, loaded ahead so moving on doesn't wait. */
   const nearby = new Map<string, Promise<Message[]>>();
@@ -195,12 +204,17 @@ export function createMailCore(
     },
 
     async loadLabels() {
-      const labels = await invoke<Label[]>("labels", { accounts: mail.scope });
-      mail.labels = labels;
-      mail.userLabels = labels.filter((l) => l.kind === "user");
+      const seq = ++labelSeq;
+      const scope = mail.scope;
       const perAccount = await Promise.all(
         mail.accounts.map(async (a) => [a, await invoke<Label[]>("labels", { accounts: [a] })] as const),
       );
+      if (seq !== labelSeq || scope !== mail.scope) return;
+      const scoped = scope?.length === 1 ? perAccount.find(([a]) => a === scope[0])?.[1] : undefined;
+      const labels = scoped ?? (await invoke<Label[]>("labels", { accounts: scope }));
+      if (seq !== labelSeq || scope !== mail.scope) return;
+      mail.labels = labels;
+      mail.userLabels = labels.filter((l) => l.kind === "user");
       mail.accountLabels = new Map(perAccount.map(([a, list]) => [a, list.filter((l) => l.kind === "user")]));
       mail.accountUnread = new Map(perAccount.map(([a, list]) => [a, new Map(list.map((l) => [l.id, l.unread]))]));
       emit({ type: "labels" });
@@ -220,7 +234,10 @@ export function createMailCore(
             id,
             account: r.account,
             subject: r.ui.fields.subject ?? "",
-            sender: `To: ${r.draft.to}`,
+            // Names where the draft has them, else addresses: a bare "<a@b>" would otherwise show as just "To:".
+            sender: `To: ${splitList(r.draft.to)
+              .map((a) => parseAddress(a).find(Boolean))
+              .join(", ")}`,
             snippet: r.sending
               ? "Sending…"
               : r.error
@@ -239,9 +256,16 @@ export function createMailCore(
         return;
       }
       if (mail.search) return searchAccounts(mail.search, seq);
-      const list = await invoke<Thread[]>("threads", { label: mail.mailbox, accounts: mail.scope });
+      const list = await invoke<Thread[]>("threads", {
+        label: mail.mailbox,
+        accounts: mail.scope,
+        limit: listLimits.get(pageKey()) ?? pageSize,
+      });
       if (seq !== loadSeq) return;
-      mail.threads = mail.sortForInbox(list);
+      const shown = emptying.has(mail.mailbox ?? "")
+        ? []
+        : list.filter((t) => !deleting.has(`${t.account} ${t.id}`));
+      mail.threads = mail.sortForInbox(shown);
       emit({ type: "threads" });
       emit({ type: "loaded" });
     },
@@ -258,18 +282,35 @@ export function createMailCore(
      * Older mail beyond what the first sync listed: fetched when the list is scrolled near its end, a page at a time per
      * account. Stops asking once the backend says there's nothing older for this mailbox and view.
      */
-    loadMore() {
-      const key = `${mail.mailbox}|${mail.scope?.join(",") ?? "all"}`;
-      if (loadingMore || mail.search || mail.mailbox === "SCHEDULED" || noMore.has(key) || Date.now() < loadMoreAfter)
+    async loadMore() {
+      const key = pageKey();
+      if (
+        loadingMore.has(key) ||
+        mail.search ||
+        mail.mailbox === "SCHEDULED" ||
+        Date.now() < (loadMoreAfter.get(key) ?? 0)
+      )
         return;
-      loadingMore = true;
-      return invoke<[number, boolean]>("load_more", { accounts: mail.scope, label: mail.mailbox })
-        .then(([added, more]) => {
-          if (!more) noMore.add(key);
-          if (added) mail.refresh();
-        })
-        .catch(() => void (loadMoreAfter = Date.now() + 60_000))
-        .finally(() => (loadingMore = false));
+      loadingMore.add(key);
+      try {
+        const limit = listLimits.get(key) ?? pageSize;
+        if (mail.threads.length >= limit) {
+          listLimits.set(key, limit + pageSize);
+          await mail.loadThreads();
+          if (pageKey() !== key || mail.search || mail.threads.length > limit) return;
+        }
+        if (noMore.has(key)) return;
+        const [added, more] = await invoke<[number, boolean]>("load_more", {
+          accounts: mail.scope,
+          label: mail.mailbox,
+        });
+        if (!more) noMore.add(key);
+        if (added) mail.refresh();
+      } catch {
+        loadMoreAfter.set(key, Date.now() + 60_000);
+      } finally {
+        loadingMore.delete(key);
+      }
     },
 
     refresh() {
@@ -291,13 +332,22 @@ export function createMailCore(
 
     loadMessages(account: string, id: string) {
       const key = `${account} ${id}`;
-      let p = nearby.get(key);
-      if (!p) {
-        p = invoke<Message[]>("thread", { account, id });
-        nearby.set(key, p);
-        p.catch(() => nearby.delete(key));
+      const cached = nearby.get(key);
+      if (cached) {
+        nearby.delete(key);
+        nearby.set(key, cached);
+        return cached;
       }
-      return p;
+      if (nearby.size >= 8) {
+        const oldest = nearby.keys().next();
+        if (!oldest.done) nearby.delete(oldest.value);
+      }
+      const request = invoke<Message[]>("thread", { account, id });
+      nearby.set(key, request);
+      request.catch(() => {
+        if (nearby.get(key) === request) nearby.delete(key);
+      });
+      return request;
     },
 
     /**
@@ -329,6 +379,7 @@ export function createMailCore(
      * and the thread is marked read. False when another thread was opened meanwhile; throws if loading failed.
      */
     async openThread(id: string, show: (messages: Message[]) => void = () => {}) {
+      if (mail.selected !== id) mail.messages = [];
       mail.selected = id;
       emit({ type: "threads" });
       const thread = mail.threads.find((t) => t.id === id);
@@ -381,7 +432,12 @@ export function createMailCore(
 
     /** Changes that differ per thread (a move into a label whose id differs by account), undone together. */
     undoableChanges(changes: Change[], trash = false) {
-      undoStack.push(changes);
+      undoStack.push(
+        changes.map(({ t, add, remove }) => {
+          const labels = t.labels.split(" ");
+          return { t, add: add.filter((l) => !labels.includes(l)), remove: remove.filter((l) => labels.includes(l)) };
+        }),
+      );
       if (undoStack.length > 50) undoStack.shift();
       return mail.applyChanges(changes, trash);
     },
@@ -390,8 +446,14 @@ export function createMailCore(
     undo() {
       const last = undoStack.pop();
       if (!last) return null;
+      // The rows come back at once, and in search results too, which a refresh doesn't reload.
+      const shown = new Set(mail.threads.map((t) => `${t.account} ${t.id}`));
+      const missing = last.map((u) => u.t).filter((t) => !shown.has(`${t.account} ${t.id}`));
+      if (missing.length) mail.threads = mail.sortForInbox([...mail.threads, ...missing].sort((a, b) => b.date - a.date));
       // The backend's mail-changed refresh puts the threads back in the list.
-      return mail.applyChanges(last.map((u) => ({ t: u.t, add: u.remove, remove: u.add })));
+      return mail.applyChanges(
+        last.filter((u) => u.add.length || u.remove.length).map((u) => ({ t: u.t, add: u.remove, remove: u.add })),
+      );
     },
 
     /** Label changes for several threads: one `modify_many` (Gmail's batch call) per account and change. */
@@ -419,15 +481,37 @@ export function createMailCore(
     /** Delete inside Trash: gone for good in Gmail too. The UI asks first and takes the threads off its list. */
     async deleteForever(list: Thread[]) {
       const byAccount = new Map<string, string[]>();
-      for (const t of list) byAccount.set(t.account, [...(byAccount.get(t.account) ?? []), t.id]);
-      await Promise.all(
-        [...byAccount].map(([account, ids]) =>
-          invoke("delete_forever", { account, ids }).catch((e) => emit({ type: "error", message: String(e) })),
-        ),
+      for (const t of list) {
+        const ids = byAccount.get(t.account);
+        if (ids) ids.push(t.id);
+        else byAccount.set(t.account, [t.id]);
+      }
+      const keys = list.map((t) => `${t.account} ${t.id}`);
+      keys.forEach((k) => deleting.add(k));
+      const results = await Promise.allSettled(
+        [...byAccount].map(([account, ids]) => invoke("delete_forever", { account, ids })),
       );
+      keys.forEach((k) => deleting.delete(k));
+      const failures = results.filter((result) => result.status === "rejected");
+      if (!failures.length) return true;
+      mail.refresh();
+      for (const failure of failures) emit({ type: "error", message: String(failure.reason) });
+      return false;
     },
 
-    emptyMailbox: (id: string) => invoke("empty_mailbox", { label: id, accounts: mail.scope }),
+    async emptyMailbox(id: string) {
+      emptying.add(id);
+      if (mail.mailbox === id && !mail.search) {
+        mail.threads = [];
+        emit({ type: "threads" });
+      }
+      try {
+        await invoke("empty_mailbox", { label: id, accounts: mail.scope });
+      } finally {
+        emptying.delete(id);
+        mail.refresh();
+      }
+    },
 
     /** Shows some accounts (null: all of them); keeps the current mailbox when it exists there. */
     setScope(list: string[] | null) {
@@ -437,6 +521,8 @@ export function createMailCore(
     },
 
     openMailbox(id: string | null) {
+      // Answers still on their way for the last list or search mustn't land in this one.
+      loadSeq++;
       mail.mailbox = id;
       mail.keptUnread.clear();
       mail.search = null;
@@ -521,6 +607,7 @@ export function relabel({ t, add, remove }: Change) {
 }
 
 function changeLocally(t: Thread, add: string[], remove: string[]) {
+  relabel({ t, add, remove });
   if (add.includes("UNREAD")) t.unread = true;
   if (remove.includes("UNREAD")) t.unread = false;
   if (add.includes("STARRED")) t.starred = true;

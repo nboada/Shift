@@ -32,7 +32,7 @@ export type ComposeState = Required<ComposeOptions>;
 
 /** What the open composer holds: the fields as typed (`body` is the editor's HTML), the email as sent, and how many
  * characters the user wrote above the signature and the quote. */
-export type Content = { fields: Fields; text: string; html: string; written: number };
+export type Content = { fields: Fields; text: string; html: string; written: number; own?: string };
 
 /** A new email becomes a draft once this much is written (body plus a subject of its own), so a stray keystroke or a
  * From switch doesn't leave a draft holding only the signature. Recipients or files make one at once. */
@@ -60,6 +60,8 @@ export type ComposeView = {
   /** The quoted original for a reply or forward, under `header`. */
   quote(m: Message, header: string): string;
   toast(msg: string, opts?: ToastOptions): Toast;
+  /** Asks a yes/no question (Check before sending); without it the composer doesn't ask. */
+  confirm?(title: string, message: string, yes: string): Promise<boolean>;
   /** Where drafts are kept, for messages: "in Gmail" or "on your mail server". */
   where(): string;
 };
@@ -79,29 +81,51 @@ export function editorContent(editor: Editor, account: string | undefined) {
   const sigHtml = signatureFor(account).html;
   const sigText =
     new DOMParser().parseFromString(sigHtml.replace(/<br\s*\/?>/gi, "\n"), "text/html").body.textContent ?? "";
+  const own = editor.state.doc.textBetween(0, messageEnd(editor.state.doc), " ").replace(/\s+/g, " ").trim();
   return {
     text: docToText(editor.state.doc, sigText),
     html: emailHtml(editor.getHTML(), sigHtml),
-    written: editor.state.doc.textBetween(0, messageEnd(editor.state.doc), " ").replace(/\s+/g, " ").trim().length,
+    written: own.length,
+    own,
   };
+}
+
+// "attached", "attachment", "enclosed", "adjunto", "pièce jointe", "anbei", "allegato": the words people write when
+// they mean to add a file.
+const MENTIONS_FILE =
+  /\b(attach(ed|ing|ment|ments)?|enclosed|i'?ve included|adjunt[oa]s?|te env[ií]o|pi[eè]ces? jointes?|ci-joint|anbei|im anhang|allegat[oi])\b/i;
+
+/** Why the email may not be ready to go: a missing subject, or a file mentioned (in what the user wrote) but not
+ * attached. Null when it looks fine. */
+export function sendWarning(subject: string, own: string, files: number): { title: string; message: string } | null {
+  if (!files && MENTIONS_FILE.test(own))
+    return { title: "Send without an attachment?", message: "Your email mentions an attachment, but there isn't one." };
+  if (!subject.trim()) return { title: "Send without a subject?", message: "This email has no subject." };
+  return null;
 }
 
 /** After a From change: the new account's signature replaces the old one, unless the old block no longer appears as inserted (edited). */
 export function swapSignature(editor: Editor, from: string, to: string) {
+  const before = signatureBlock(from);
+  const after = signatureBlock(to);
+  if (!before) {
+    if (after) editor.commands.insertContentAt(messageEnd(editor.state.doc), after, { updateSelection: false });
+    return;
+  }
   const exts = editor.extensionManager.extensions;
   const normal = (html: string) => (html ? generateHTML(generateJSON(html, exts), exts) : "");
-  const [before, after] = [normal(signatureBlock(from)), normal(signatureBlock(to))];
   const body = editor.getHTML();
-  // shortcut: from an account without a signature, the new one is only added to emails without a quote (at the end); place it above the quote if forwards need it.
-  const next = before
-    ? body.includes(before)
-      ? body.replace(before, () => after)
-      : null
-    : body.includes("<blockquote")
-      ? null
-      : body + after;
-  // Always reset when found, even if unchanged: it rebuilds the HTML signature's preview for the new account.
-  if (next !== null) editor.chain().setContent(next, { emitUpdate: false }).setTextSelection(0).run();
+  const previous = normal(before);
+  if (!body.includes(previous)) return;
+  const { from: start, to: end } = editor.state.selection;
+  editor
+    .chain()
+    .setContent(
+      body.replace(previous, () => normal(after)),
+      { emitUpdate: false },
+    )
+    .setTextSelection({ from: start, to: end })
+    .run();
 }
 
 /** The editing instructions in the Write with AI menu. */
@@ -147,7 +171,7 @@ export function messageText(m: Pick<Message, "text" | "html">) {
     const full = body.textContent ?? "";
     for (const q of body.querySelectorAll(QUOTE_HTML)) {
       // The quote is that element and everything after it in its block (Outlook puts the header first).
-      for (let n = q.nextSibling; n; n = q.nextSibling) n.remove();
+      while (q.nextSibling) q.nextSibling.remove();
       q.remove();
     }
     text = body.textContent?.trim() ? body.textContent : full;
@@ -161,10 +185,13 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   let state: ComposeState | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let queue: Promise<unknown> = Promise.resolve();
+  let closing: Promise<void> | null = null;
   /** Composers being sent or scheduled: a second ⌘↩ or tap during the first must not send the email twice. */
   const submitting = new WeakSet<ComposeState>();
-  /** A forward's files still downloading; Send and Send later wait for them so the email doesn't go out without them. */
-  const pendingFiles = new WeakMap<ComposeState, Promise<void>>();
+  /** Attachment reads and reopened draft details must finish before saving or sending. */
+  const pendingInputs = new WeakMap<ComposeState, Promise<void>>();
+  /** The send still in its Undo countdown, so ⌘Z can take it back after another toast replaced its own. */
+  let undoable: { until: number; cancel: () => void } | null = null;
 
   /** Recipients and subject as each composer opened, so a reply's own don't count as written. */
   const openedWith = new WeakMap<ComposeState, Fields>();
@@ -207,7 +234,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     clearTimeout(timer);
     // drafts.update replaces the whole message, so every save re-uploads the files; with big ones, save less often.
     const bytes = state.attachments.reduce((n, f) => n + f.size, 0);
-    timer = setTimeout(() => void (hasContent() && save()), bytes > 1_000_000 ? 15_000 : 1500);
+    timer = setTimeout(() => void (hasContent() && saveCurrent()), bytes > 1_000_000 ? 15_000 : 1500);
   }
 
   /**
@@ -236,19 +263,31 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     return saved;
   }
 
+  async function saveCurrent() {
+    const s = state;
+    if (!s) return false;
+    if (pendingInputs.has(s)) await pendingInputs.get(s);
+    return state === s && save(s);
+  }
+
   const ui = (s: ComposeState, f: Fields) => ({ fields: f, opts: { title: s.title, context: s.context } });
 
   /** Schedules an edited scheduled email again for the time it had (`resumeAt`). */
   const resume = (s: ComposeState, draft: unknown, f: Fields) =>
     invoke("schedule_send", { account: s.account, draft, draftId: s.draftId, sendAt: s.resumeAt, ui: ui(s, f) });
 
+  /** Resolves to the new composer, or nothing when the email already open stayed open (its draft couldn't be saved). */
   async function open(f: Fields = {}, opts: ComposeOptions = {}) {
     view.opening?.();
-    if (state) {
+    if (state || closing) {
       await close();
       // Its draft couldn't be saved, so it came back open: keep it rather than replace it.
       if (state) return;
     }
+    return show(f, opts);
+  }
+
+  async function show(f: Fields, opts: ComposeOptions) {
     const inline = !!opts.inline && !!mail.selected && (!opts.context || opts.context.thread_id === mail.selected);
     state = {
       title: opts.title ?? "New Email",
@@ -264,15 +303,33 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     const s = state;
     await view.show(f, s);
     // One reopened after a failed save was already written in: nothing in it was there to begin with.
-    if (state === s && !opts.touched) openedWith.set(s, fields());
+    if (state !== s) return;
+    if (!opts.touched) openedWith.set(s, fields());
     view.error("");
-    view.status(state.draftId ? "Saved" : "");
+    view.status(s.draftId ? "Saved" : "");
+    return s;
   }
 
   /** Closes the composer, keeping the draft (default) or deleting it. */
-  async function close(discard = false) {
+  // Discard chosen while a keep-close still waits on files: the composer is still on screen, so Discard wins.
+  let discardWhileClosing = false;
+  function close(discard = false) {
+    if (closing) discardWhileClosing ||= discard;
+    else
+      closing = finishClose(discard).finally(() => {
+        closing = null;
+        discardWhileClosing = false;
+      });
+    return closing;
+  }
+
+  async function finishClose(discard: boolean) {
     const s = state;
-    if (!s) return;
+    // Mid-send: the send closes it, and a save now would recreate the draft being sent.
+    if (!s || submitting.has(s)) return;
+    if (pendingInputs.has(s)) await pendingInputs.get(s);
+    if (state !== s) return;
+    discard ||= discardWhileClosing;
     const keep = !discard && hasContent();
     const draft = keep ? payload(s) : null;
     const f = fields();
@@ -295,10 +352,10 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
           (err) => void view.toast(`Couldn't schedule it again, so it's in Drafts: ${err}`),
         );
       }
-      // Not in Gmail: bring it back rather than lose it, unless another email was opened meanwhile.
-      if (state) return void view.toast(`Couldn't save a draft ${view.where()}; it wasn't kept`, { kind: "error" });
-      await open(f, { ...s, touched: true });
-      view.error(`Couldn't save this draft ${view.where()}, so it's still open. Check your connection and close it again.`);
+      await show(f, { ...s, touched: true });
+      view.error(
+        `Couldn't save this draft ${view.where()}, so it's still open. Check your connection and close it again.`,
+      );
     }
   }
 
@@ -323,23 +380,39 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     return bad ? `Check this address: ${bad}` : "";
   }
 
-  /** Waits for a forward's files, saying so while it does. */
-  async function filesReady(s: ComposeState) {
-    const pending = pendingFiles.get(s);
-    if (!pending) return;
-    view.error("Attaching files…");
-    await pending;
-    view.error("");
+  function prepare(s: ComposeState, work: () => Promise<void>) {
+    const next = (pendingInputs.get(s) ?? Promise.resolve())
+      .then(async () => {
+        if (state === s) await work();
+      })
+      .finally(() => {
+        if (pendingInputs.get(s) === next) pendingInputs.delete(s);
+      });
+    pendingInputs.set(s, next);
+    return next;
+  }
+
+  /** Check before sending: false when the user chose to go back to the email. */
+  async function readyToSend(s: ComposeState) {
+    if (!settings.composer.checkBeforeSend || !view.confirm) return true;
+    const c = view.read();
+    const warning = sendWarning(c.fields.subject ?? "", c.own ?? "", s.attachments.length);
+    if (!warning) return true;
+    return (await view.confirm(warning.title, warning.message, "Send anyway")) && state === s;
   }
 
   async function send() {
     const s = state;
     if (!s || submitting.has(s)) return;
-    const problem = recipientProblem(fields());
-    if (problem) return view.error(problem);
     submitting.add(s);
-    await filesReady(s);
+    await pendingInputs.get(s);
     if (state !== s) return void submitting.delete(s);
+    const problem = recipientProblem(fields());
+    if (problem) {
+      submitting.delete(s);
+      return view.error(problem);
+    }
+    if (!(await readyToSend(s))) return void submitting.delete(s);
     const draft = payload(s);
     const f = fields();
     // Let any pending save finish first, so it can't recreate the draft after it's been sent.
@@ -351,14 +424,16 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       // Undo send goes through the scheduled queue, due in `delay` seconds: it's saved in Drafts and on this device, so
       // quitting or restarting for an update during the countdown still sends it, and Undo cancels the schedule.
       let id: number;
+      let sendAt: number;
       try {
         if (!(await save(s, draft)))
           throw new Error("Couldn't save it to Drafts, so it wasn't sent. Check your connection and try again");
+        sendAt = Date.now() + delay * 1000;
         id = await invoke<number>("schedule_send", {
           account: s.account,
           draft,
           draftId: s.draftId,
-          sendAt: Date.now() + delay * 1000,
+          sendAt,
           ui: ui(s, f),
         });
       } catch (err) {
@@ -367,24 +442,28 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       }
       state = null;
       view.hide();
-      const sending = view.toast(`Sending in ${delay}s…`, {
-        ms: delay * 1000,
-        action: {
-          label: "Undo",
-          run: () => {
-            clearInterval(tick);
-            invoke("reschedule", { account: s.account, id, sendAt: null }).then(
-              () => reopen(),
-              (err) => void view.toast(String(err)),
-            );
-          },
-        },
+      const cancel = () => {
+        clearInterval(tick);
+        sending.close();
+        if (undoable?.cancel === cancel) undoable = null;
+        invoke("reschedule", { account: s.account, id, sendAt: null }).then(
+          () => reopen(),
+          (err) => void view.toast(String(err)),
+        );
+      };
+      undoable = { until: sendAt, cancel };
+      const remaining = () => Math.ceil((sendAt - Date.now()) / 1000);
+      if (remaining() <= 0) return;
+      const sending = view.toast(`Sending in ${remaining()}s…`, {
+        expiresAt: sendAt,
+        action: { label: "Undo", run: cancel },
       });
-      let left = delay;
+
       // open: another toast may have replaced this one mid-countdown.
       const tick = setInterval(() => {
-        if (!sending.open || left <= 1) return clearInterval(tick);
-        sending.setMessage(`Sending in ${--left}s…`);
+        const left = remaining();
+        if (!sending.open || left <= 0) return clearInterval(tick);
+        sending.setMessage(`Sending in ${left}s…`);
       }, 1000);
       return;
     }
@@ -407,17 +486,25 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   async function schedule(at: Date): Promise<boolean> {
     const s = state;
     if (!s || submitting.has(s)) return false;
-    const problem = recipientProblem(fields());
-    if (problem) return (view.error(problem), false);
-    if (at.getTime() <= Date.now()) return (view.error("Pick a time in the future"), false);
     submitting.add(s);
-    await filesReady(s);
+    await pendingInputs.get(s);
     if (state !== s) return (submitting.delete(s), false);
+    const problem = recipientProblem(fields());
+    if (problem) {
+      submitting.delete(s);
+      return (view.error(problem), false);
+    }
+    if (!(at.getTime() > Date.now())) {
+      submitting.delete(s);
+      return (view.error("Pick a time in the future"), false);
+    }
+    if (!(await readyToSend(s))) return (submitting.delete(s), false);
     const draft = payload(s);
     const f = fields();
     // Saved to Gmail Drafts first, so the email is safe there (and visible on other devices) until it goes out.
-    await save(s, draft);
     try {
+      if (!(await save(s, draft)))
+        throw new Error("Couldn't save the latest draft. Check your connection and schedule it again.");
       const id = await invoke<number>("schedule_send", {
         account: s.account,
         draft,
@@ -428,12 +515,12 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       state = null;
       view.hide();
       view.toast(`Scheduled for ${formatWhen(at)}`, {
-        ms: 6000,
         action: {
           label: "Undo",
           run: () =>
-            void invoke("reschedule", { account: s.account, id, sendAt: null }).then(() =>
-              open(f, { ...s, touched: true, resumeAt: null }),
+            void invoke("reschedule", { account: s.account, id, sendAt: null }).then(
+              () => open(f, { ...s, touched: true, resumeAt: null }),
+              (err) => void view.toast(String(err), { kind: "error" }),
             ),
         },
       });
@@ -449,19 +536,25 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   async function addFiles(list: Iterable<File>, read: (f: File) => Promise<OutFile> = readFile) {
     const s = state;
     if (!s) return;
-    for (const file of list) {
-      const tooBig = checkSize(s.attachments, file.size);
-      if (tooBig) {
-        view.error(tooBig);
-        break;
+    const files = Array.from(list);
+    return prepare(s, async () => {
+      for (const file of files) {
+        const tooBig = checkSize(s.attachments, file.size);
+        if (tooBig) {
+          view.error(tooBig);
+          break;
+        }
+        const f = await read(file).catch(() => null);
+        if (state !== s) return;
+        if (!f) {
+          view.error(`Couldn't attach ${file.name}`);
+          continue;
+        }
+        s.attachments.push(f);
+        view.files();
+        touch();
       }
-      const f = await read(file).catch(() => null);
-      if (state !== s) return;
-      if (!f) continue;
-      s.attachments.push(f);
-      view.files();
-      touch();
-    }
+    });
   }
 
   function removeFile(i: number) {
@@ -491,20 +584,15 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     }
   }
 
-  /** Adds `m`'s files to the open composer (a forward, a reopened draft). Send waits for them (`pendingFiles`). */
+  /** Adds `m`'s files to the open composer (a forward, a reopened draft). Send waits for them (`pendingInputs`). */
   function attachFrom(m: Message, account: string) {
     const s = state;
     if (!s) return Promise.resolve();
-    const files = downloadFiles(s, m, account);
-    pendingFiles.set(
-      s,
-      files.finally(() => pendingFiles.delete(s)),
-    );
-    return files;
+    return prepare(s, () => downloadFiles(s, m, account));
   }
 
   /** Replies to or forwards `last`: the newest message, or the one whose own buttons were clicked. */
-  function reply(kind: ReplyKind, last = mail.messages.at(-1)) {
+  function reply(kind: ReplyKind, last = mail.messages.findLast((m) => !m.draft) ?? mail.messages.at(-1)) {
     if (!last || !mail.selected) return;
     const thread = mail.threads.find((t) => t.id === mail.selected);
     const account = thread?.account ?? mail.defaultAccount();
@@ -522,7 +610,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
         },
         { title: "Forward", inline, account },
       );
-      return opened.then(() => attachFrom(last, account));
+      return opened.then((s) => (s && state === s ? attachFrom(last, account) : undefined));
     }
     const mine = !notMe(last.sender);
     const primary = mine ? splitAddresses(last.recipients) : [last.reply_to || last.sender];
@@ -560,11 +648,15 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     const account = mail.threads.find((t) => t.id === id)?.account ?? mail.defaultAccount();
     const lookup = invoke<[string, string, string] | null>("find_draft", { account, thread: id }).catch(() => null);
     const msgs = await invoke<Message[]>("thread", { account, id }).catch(() => [] as Message[]);
-    // The draft is the newest message in its conversation; a reply draft answers the one before it.
-    const m = msgs.at(-1);
+    const drafts = msgs.filter((m) => m.draft);
+    const foundMessage = drafts.length === 1 ? undefined : (await lookup)?.[1];
+    const m = drafts.length === 1 ? drafts[0] : msgs.find((m) => m.id === foundMessage);
     if (!m) return false;
-    const earlier = msgs.at(-2);
-    await open(
+    const earlier = msgs
+      .slice(0, msgs.indexOf(m))
+      .filter((m) => !m.draft)
+      .at(-1);
+    const s = await open(
       { to: m.recipients, cc: m.cc, subject: m.subject, body: m.html ?? textToHtml(m.text ?? "") },
       {
         title: "Draft",
@@ -574,11 +666,11 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
         context: earlier ? { thread_id: id, in_reply_to: earlier.message_id, references: m.refs } : null,
       },
     );
-    const s = state;
     if (!s) return true;
-    queue = queue.then(async () => {
+    void prepare(s, async () => {
       const found = await lookup;
-      if (!found) {
+      // Gmail gives a draft a new message id on every save, so the id only picks between several drafts in a thread.
+      if (!found || (drafts.length !== 1 && found[1] !== m.id)) {
         if (state === s) view.error(`Couldn't find this draft ${view.where()}; saving makes a new one.`);
         return;
       }
@@ -588,8 +680,6 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       view.status("Saved");
       if (bcc && !fields().bcc) {
         setBcc(bcc);
-        // A save made before the Bcc arrived went out without it.
-        if (s.touched) touch();
       }
     });
     void attachFrom(m, account);
@@ -600,6 +690,9 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   async function editScheduled(id: string) {
     const r = mail.scheduledRows.get(id);
     if (!r) return;
+    // Close what's open first: once taken off the schedule, it must open, not wait behind a draft that can't save.
+    if (state) await close();
+    if (state) return;
     // One step in the backend, so it can't be sent between reading it and taking it off the schedule.
     let attachments: OutFile[] | null;
     try {
@@ -624,7 +717,11 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     const r = mail.scheduledRows.get(id);
     if (!r) return;
     if (action === "edit") return editScheduled(id);
-    if (action === "sendNow") return invoke("reschedule", { account: r.account, id: r.id, sendAt: Date.now() });
+    if (action === "sendNow")
+      return invoke("reschedule", { account: r.account, id: r.id, sendAt: Date.now() }).then(
+        () => void view.toast("Sending now…"),
+        (err) => void view.toast(String(err), { kind: "error" }),
+      );
     if (action === "cancel" || action === "trash") {
       return invoke("reschedule", { account: r.account, id: r.id, sendAt: null }).then(
         () => void view.toast("Send cancelled. The email is in Drafts."),
@@ -634,20 +731,25 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
 
   /** Saves an open draft before the app quits, putting a scheduled email being edited back on its schedule. */
   async function flush() {
-    const s = state;
-    if (!s || !hasContent()) return;
-    const draft = payload(s);
-    const f = fields();
-    if ((await save(s, draft)) && s.resumeAt && s.resumeAt > Date.now()) await resume(s, draft, f).catch(() => {});
+    await close();
+    if (state) {
+      throw new Error(
+        submitting.has(state)
+          ? "Wait for the current send to finish."
+          : "Your draft is still open. Save it before quitting.",
+      );
+    }
   }
 
   /** Asks the AI to draft a reply to the open conversation, from the user's `notes`. */
-  function aiReply(notes: string) {
+  async function aiReply(notes: string) {
     const s = state;
-    if (!s) return Promise.reject(new Error("No email is open"));
+    if (!s?.context) throw new Error("Open a reply first");
+    const messages = await mail.loadMessages(s.account, s.context.thread_id);
+    if (s !== state) throw new Error("The reply was closed");
     const name = accountSettings(s.account).name;
     // A draft already in the conversation isn't part of it yet: only what was sent and received.
-    const conversation = mail.messages
+    const conversation = messages
       .filter((m) => !m.draft)
       .slice(-8)
       .map((m) => `From: ${m.sender}\nDate: ${new Date(m.date).toLocaleString()}\n\n${messageText(m).slice(0, 4000)}`)
@@ -663,15 +765,25 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   const aiRewrite = (text: string, instruction: string) =>
     invoke<string>("ai_rewrite", { text, instruction, rules: settings.ai.writingRules });
 
+  /** Takes back a send still in its Undo countdown; false when there's none. */
+  function undoSend() {
+    const u = undoable;
+    undoable = null;
+    if (!u || Date.now() >= u.until) return false;
+    u.cancel();
+    return true;
+  }
+
   return {
     get state() {
       return state;
     },
+    undoSend,
     open,
     close,
     write,
     touch,
-    save: () => save(),
+    save: saveCurrent,
     hasContent,
     setAccount,
     send,
