@@ -443,6 +443,10 @@ mod kv {
     pub fn synchronize() {
         NSUbiquitousKeyValueStore::defaultStore().synchronize();
     }
+
+    pub fn remove(key: &str) {
+        NSUbiquitousKeyValueStore::defaultStore().removeObjectForKey(&NSString::from_str(key));
+    }
 }
 
 #[cfg(not(target_vendor = "apple"))]
@@ -457,6 +461,7 @@ mod kv {
     }
     pub fn set(_key: &str, _value: &str) {}
     pub fn synchronize() {}
+    pub fn remove(_key: &str) {}
 }
 
 // ---- iCloud Keychain ----
@@ -840,6 +845,55 @@ fn add_synced_account(s: &State, entry: &Entry) -> Result<()> {
         .unwrap_or_else(PoisonError::into_inner)
         .push(Account::new(entry.email.clone(), conn));
     Ok(())
+}
+
+/// `SHIFT_ICLOUD_SELFTEST`: checks a signed build's iCloud access without touching accounts or settings, using a
+/// throwaway key-value entry and iCloud Keychain item. `write` leaves them for another Mac, `read` checks what another
+/// Mac wrote and deletes it, anything else writes, reads back and deletes on this Mac.
+pub fn self_test(mode: &str) -> String {
+    const KEY: &str = "selftest";
+    let service = crate::auth::KEYCHAIN_SERVICE;
+    let signed_in = kv::signed_in();
+    let stamp = crate::now_ms().to_string();
+    if mode == "read" {
+        kv::synchronize();
+        let value = kv::snapshot().get(KEY).cloned();
+        let keychain = cloud_entry(service, KEY).and_then(|e| {
+            let secret = e.get_password()?;
+            let _ = e.delete_credential();
+            Ok(secret)
+        });
+        kv::remove(KEY);
+        kv::synchronize();
+        return serde_json::json!({
+            "icloudSignedIn": signed_in,
+            "keyValue": value,
+            "keychain": keychain.unwrap_or_else(|e| format!("error: {e:#}")),
+        })
+        .to_string();
+    }
+    kv::set(KEY, &stamp);
+    kv::synchronize();
+    let kv_ok = kv::snapshot().get(KEY) == Some(&stamp);
+    let keychain = cloud_entry(service, KEY).and_then(|e| {
+        e.set_password(&stamp)?;
+        anyhow::ensure!(e.get_password()? == stamp, "read back a different value");
+        if mode != "write" {
+            let _ = e.delete_credential();
+        }
+        Ok(())
+    });
+    if mode != "write" {
+        kv::remove(KEY);
+        kv::synchronize();
+    }
+    serde_json::json!({
+        "icloudSignedIn": signed_in,
+        "wrote": stamp,
+        "keyValueRoundTrip": kv_ok,
+        "keychain": keychain.map_or_else(|e| format!("{e:#}"), |()| "ok".into()),
+    })
+    .to_string()
 }
 
 #[cfg(test)]
