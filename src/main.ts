@@ -35,7 +35,7 @@ import { Menu } from "@tauri-apps/api/menu";
 import AirDatepicker from "air-datepicker";
 import localeEnModule from "air-datepicker/locale/en";
 import { attachmentButton, fileIcon } from "./attachments";
-import { type Fields, type Label, type Message, type Thread, SECTIONS, SYSTEM, createMailCore } from "./core/mail";
+import { type Fields, type Message, type Thread, SECTIONS, SYSTEM, createMailCore } from "./core/mail";
 import { AI_EDITS, type ComposeState, createComposer, editorContent, ownText, swapSignature } from "./core/composer";
 import {
   type ReplyKind,
@@ -99,21 +99,8 @@ if (import.meta.env.DEV) {
 }
 
 /** The first key bound to an action, formatted for display ("⇧R"), if it has one. */
-const keyLabel = (action: string) => {
-  const k = keysFor(settings.shortcuts)[action]?.[0];
-  return k ? formatCombo(k) : undefined;
-};
-
-/** Unread Inbox mail across every account in the unified view, on the Dock icon, whichever account is on screen. */
-async function updateDockBadge() {
-  const count = settings.inbox.unreadBadge
-    ? ((await invoke<Label[]>("labels", { accounts: null })).find((l) => l.id === "INBOX")?.unread ?? 0)
-    : 0;
-  // The window plugin is desktop-only; iOS has no Dock badge to set.
-  await getCurrentWindow()
-    .setBadgeCount(count || undefined)
-    .catch(() => {});
-}
+let shortcutLabels: Record<string, string> = {};
+const keyLabel = (action: string) => shortcutLabels[action];
 
 /** An account's small round avatar: its initial in its colour. */
 const accountAvatar = (a: string) =>
@@ -132,7 +119,7 @@ function drawMailboxes() {
   const labels = mail.labels;
   labelColorCss(labels.map((l) => l.color ?? ""));
   const badge = settings.inbox.unreadBadge;
-  void updateDockBadge();
+
   const { order, hidden, expanded } = settings.sidebar;
   // With several accounts each folder can open into a row per account, like Spark: the folder row is every account
   // together, an account row narrows the folder to that account.
@@ -140,6 +127,10 @@ function drawMailboxes() {
   const only = scopedAccount();
   const unreadIn = (a: string, id: string) => mail.accountUnread.get(a)?.get(id) ?? 0;
   const inboxTotal = unifiedAccounts().reduce((n, a) => n + unreadIn(a, "INBOX"), 0);
+  if (!IS_IOS)
+    void getCurrentWindow()
+      .setBadgeCount(badge && inboxTotal ? inboxTotal : undefined)
+      .catch(() => {});
   const here = (id: string | null) => !mail.search && id === mail.mailbox;
   const current = (on: boolean) => (on ? ' class="active" aria-current="page"' : "");
   // One chevron, turned by CSS when its row is open, so toggling can rotate it.
@@ -315,12 +306,12 @@ threadList.after(ghostLayer);
  * on from there. A row that's gone fades and slides out where it was while the rows below close the gap. */
 function renderThreads() {
   const same = !reduceMotion() && listKey() === drawnFor;
-  const listTop = threadList.getBoundingClientRect().top;
+
   const before = same
     ? new Map(
         [...threadList.querySelectorAll<HTMLElement>(LIST_ROWS)].map((li) => [
           rowKey(li),
-          { li, rect: li.getBoundingClientRect(), top: li.getBoundingClientRect().top - listTop },
+          { li, rect: li.getBoundingClientRect() },
         ]),
       )
     : null;
@@ -341,7 +332,7 @@ function renderThreads() {
       );
       continue;
     }
-    const dy = (was.top - (li.getBoundingClientRect().top - listTop)) / scale;
+    const dy = (was.rect.top - li.getBoundingClientRect().top) / scale;
     if (Math.abs(dy) >= 1)
       li.animate(
         { transform: [`translateY(${dy}px)`, "none"] },
@@ -373,6 +364,39 @@ function renderThreads() {
   }
 }
 
+let previousRows = new Map<string, { html: string; el: HTMLElement }>();
+function paintRows(rows: [string, string][]) {
+  if (!previousRows.size) {
+    threadList.innerHTML = rows.map(([, html]) => html).join("");
+    rows.forEach(([key, html], i) => previousRows.set(key, { html, el: threadList.children[i] as HTMLElement }));
+    return;
+  }
+  const keys = new Set(rows.map(([key]) => key));
+  for (const [key, { el }] of previousRows) {
+    if (!keys.has(key)) {
+      el.remove();
+      previousRows.delete(key);
+    }
+  }
+  let cursor = threadList.firstElementChild;
+  const template = document.createElement("template");
+  for (const [key, html] of rows) {
+    let row = previousRows.get(key);
+    if (row?.html !== html) {
+      template.innerHTML = html;
+      const el = template.content.firstElementChild as HTMLElement;
+      if (row) {
+        if (cursor === row.el) cursor = el;
+        row.el.replaceWith(el);
+      }
+      row = { html, el };
+      previousRows.set(key, row);
+    }
+    if (row.el !== cursor) threadList.insertBefore(row.el, cursor);
+    cursor = row.el.nextElementSibling;
+  }
+}
+
 function drawThreads() {
   syncToolbar();
   $("#list-title").textContent = listTitle();
@@ -384,6 +408,7 @@ function drawThreads() {
   $("#view-btn").hidden = !!mail.search || mail.mailbox !== "INBOX";
   $("#cleanup-btn").hidden = !!mail.search || mail.mailbox !== "INBOX";
   if (!mail.threads.length) {
+    previousRows.clear();
     threadList.innerHTML = `<li class="empty">${mail.search ? "No results" : "No messages"}</li>`;
     return;
   }
@@ -395,27 +420,30 @@ function drawThreads() {
     0,
     Math.max(drawn, mail.threads.findIndex((t) => t.id === mail.selected) + PAGE / 2),
   );
-  if (!mail.smartInbox()) {
-    let last = "";
-    threadList.innerHTML = visible
-      .map((t) => {
-        const group =
-          mail.search || mail.mailbox === "SCHEDULED"
-            ? ""
-            : mail.pinnedFirst() && t.starred
-              ? PINNED_HEAD
-              : dateGroup(t.date);
-        const head = group !== last ? `<li class="section">${group}</li>` : "";
-        last = group;
-        return head + threadRow(t);
-      })
-      .join("");
-    return;
+  const rows: [string, string][] = [];
+  let last = "";
+  const ordered = mail.smartInbox()
+    ? SECTIONS.flatMap(([key]) => visible.filter((t) => mail.sectionOf(t) === key))
+    : visible;
+  for (const t of ordered) {
+    const group = mail.smartInbox()
+      ? mail.sectionOf(t)
+      : mail.search || mail.mailbox === "SCHEDULED"
+        ? ""
+        : mail.pinnedFirst() && t.starred
+          ? PINNED_HEAD
+          : dateGroup(t.date);
+    if (group !== last) {
+      const section = mail.smartInbox() && SECTIONS.find(([key]) => key === group);
+      rows.push([
+        `section:${group}`,
+        `<li class="section">${section ? iconHtml(section[2]) + section[1] : group}</li>`,
+      ]);
+      last = group;
+    }
+    rows.push([JSON.stringify([t.account, t.id]), threadRow(t)]);
   }
-  threadList.innerHTML = SECTIONS.map(([key, title, icon]) => {
-    const rows = visible.filter((t) => mail.sectionOf(t) === key);
-    return rows.length ? `<li class="section">${iconHtml(icon)}${title}</li>${rows.map(threadRow).join("")}` : "";
-  }).join("");
+  paintRows(rows);
 }
 
 const searchingTitle = (q: string) => `Searching ${inMail() === "in Gmail" ? "Gmail" : "your mail"} for “${q}”…`;
@@ -2788,9 +2816,17 @@ onSettingsChange((path) => {
   if (mail.accounts.length && (path === "*" || path === "accountOrder")) mail.setAccounts(mail.accounts);
   // Account names, colours and order show in the sidebar.
   if (mail.accounts.length && (path === "*" || path.startsWith("account"))) drawMailboxes();
-  bindings = bindingsFrom(settings.shortcuts);
+  if (path === "*" || path === "shortcuts") {
+    bindings = bindingsFrom(settings.shortcuts);
+    shortcutLabels = Object.fromEntries(
+      Object.entries(keysFor(settings.shortcuts)).map(([action, keys]) => [
+        action,
+        keys[0] ? formatCombo(keys[0]) : "",
+      ]),
+    );
+    updateShortcutTips();
+  }
   renderViewButton();
-  updateShortcutTips();
   if (!app.hidden && (path === "*" || path.startsWith("inbox.") || path === "accounts")) mail.refresh();
   // Opening or closing a folder's account rows happens in place (toggleFolder), so it needs no redraw.
   else if (!app.hidden && path.startsWith("sidebar.") && path !== "sidebar.expanded") void mail.loadLabels();

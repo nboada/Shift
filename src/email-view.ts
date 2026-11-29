@@ -18,12 +18,16 @@ export const esc = (s: string) =>
 
 export { bareEmail, displayName };
 
+const rowTime = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const rowDay = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const rowDate = new Intl.DateTimeFormat();
+
 export function shortDate(ms: number) {
   const d = new Date(ms);
   const now = new Date();
-  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  if (d.getFullYear() === now.getFullYear()) return d.toLocaleDateString([], { month: "short", day: "numeric" });
-  return d.toLocaleDateString();
+  if (d.toDateString() === now.toDateString()) return rowTime.format(d);
+  if (d.getFullYear() === now.getFullYear()) return rowDay.format(d);
+  return rowDate.format(d);
 }
 
 const hash = (text: string) => [...text].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 0);
