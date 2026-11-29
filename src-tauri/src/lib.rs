@@ -2509,7 +2509,7 @@ async fn refresh_after_send(app: &AppHandle, a: &Account, draft: &Draft) {
 /// Sends through Gmail; a saved draft goes out with `drafts.send`, which also removes it from Drafts.
 async fn deliver(
     s: &State,
-    a: &Account,
+    a: &Arc<Account>,
     draft: &Draft,
     draft_id: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -2534,7 +2534,7 @@ async fn deliver(
 
 /// Sends over SMTP, then files a copy in Sent (IMAP servers don't) and deletes the draft it came from.
 async fn deliver_imap(
-    a: &Account,
+    a: &Arc<Account>,
     cfg: &imap::Config,
     draft: &Draft,
     draft_id: Option<&str>,
@@ -2547,20 +2547,25 @@ async fn deliver_imap(
         .collect();
     let password = auth::password(&a.email)?;
     imap::send(cfg, &password, &a.email, &to, &imap::without_bcc(&raw)).await?;
-    // The email is out: a failure filing it mustn't report the send as failed, which would invite sending it again.
-    let filed = async {
-        let mut s = imap::connect(cfg, &password).await?;
-        imap::append(&mut s, a, "SENT", "(\\Seen)", &raw).await?;
-        if let Some(id) = draft_id.filter(|id| !id.is_empty()) {
-            imap::remove_by_msgid(&mut s, a, "DRAFT", id).await?;
+    // The email is out, so this returns now and a scheduled send is marked done at once. Filing it takes a while with
+    // big files; a send still claimed when Shift quits goes out again at launch, and SMTP can't tell it's a repeat.
+    // A failure filing it mustn't report the send as failed either, which would invite sending it again.
+    let (a, cfg, draft_id) = (Arc::clone(a), cfg.clone(), draft_id.map(str::to_owned));
+    tauri::async_runtime::spawn(async move {
+        let filed = async {
+            let mut s = imap::connect(&cfg, &password).await?;
+            imap::append(&mut s, &a, "SENT", "(\\Seen)", &raw).await?;
+            if let Some(id) = draft_id.filter(|id| !id.is_empty()) {
+                imap::remove_by_msgid(&mut s, &a, "DRAFT", &id).await?;
+            }
+            let _ = s.logout().await;
+            anyhow::Ok(())
         }
-        let _ = s.logout().await;
-        anyhow::Ok(())
-    }
-    .await;
-    if let Err(e) = filed {
-        eprintln!("{}: sent, but couldn't file it in Sent: {e:#}", a.email);
-    }
+        .await;
+        if let Err(e) = filed {
+            eprintln!("{}: sent, but couldn't file it in Sent: {e:#}", a.email);
+        }
+    });
     Ok(())
 }
 
@@ -2632,7 +2637,7 @@ fn schedule_send(
     }
     // Sending a saved draft is safe to retry (Gmail answers 404 once it's gone out); a raw send isn't, so a lost reply
     // could send it twice. The composer saves first; without a draft id that save failed.
-    if draft_id.is_none() {
+    if draft_id.as_deref().is_none_or(str::is_empty) {
         return Err(anyhow::anyhow!(
             "Couldn't save it to Drafts first, so it isn't scheduled. Check your connection and try again"
         )
@@ -2740,49 +2745,57 @@ fn reschedule(
 
 /// Sends what's due. A draft deleted or sent elsewhere (404) is dropped; other failures retry on the next tick.
 // shortcut: only sends while Shift is running; a server-side sender would be needed to send with the Mac off.
-async fn send_due(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
-    // Another sync is already sending; it re-reads the due rows itself, so nothing is skipped.
+async fn send_due(app: &AppHandle, a: &Arc<Account>) -> anyhow::Result<()> {
+    // Another sync is already sending; it reads the due rows again before letting go, so nothing is skipped.
     let Ok(_sending) = a.sending.try_lock() else {
         return Ok(());
     };
     let s = app.state::<State>();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_millis() as i64;
-    let due = db::scheduled(&a.db(), Some(now))?;
     // One email that fails (a bad address, a file too big) mustn't hold up the others: each is tried, and the first
     // error is reported once the rest have gone.
     let mut first_error = None;
-    for r in due {
-        // Claimed first: from here a cancel is refused instead of racing the send. Skipped if it was cancelled or
-        // moved later while earlier ones went out.
-        if !db::claim(&a.db(), r.id, now)? {
-            continue;
+    let mut tried = std::collections::HashSet::new();
+    // Again until nothing new is due: an Undo send that fell due while a big one uploaded goes now, not next tick.
+    loop {
+        let now = now_ms();
+        let due: Vec<_> = db::scheduled(&a.db(), Some(now))?
+            .into_iter()
+            .filter(|r| tried.insert(r.id))
+            .collect();
+        if due.is_empty() {
+            break;
         }
-        let _ = app.emit(CHANGED, ());
-        let draft = serde_json::from_value::<Draft>(r.draft);
-        let result = match &draft {
-            Ok(d) => deliver(&s, a, d, r.draft_id.as_deref()).await,
-            Err(e) => Err(anyhow::anyhow!("{e}")),
-        };
-        match result {
-            Ok(()) => {
-                db::finish_scheduled(&a.db(), r.id)?;
-                if let Ok(d) = &draft {
-                    refresh_after_send(app, a, d).await;
-                }
-                let _ = app.emit("scheduled-sent", ());
-            }
-            // The draft was sent or deleted elsewhere, or by an earlier attempt whose answer was lost.
-            Err(e) if gmail::is_not_found(&e) => db::finish_scheduled(&a.db(), r.id)?,
-            Err(e) => {
-                db::release(&a.db(), r.id, &format!("{e:#}"))?;
-                let _ = app.emit(CHANGED, ());
-                first_error.get_or_insert(e);
+        for r in due {
+            // Claimed first: from here a cancel is refused instead of racing the send. Skipped if it was cancelled or
+            // moved later while earlier ones went out.
+            if !db::claim(&a.db(), r.id, now)? {
                 continue;
             }
+            let _ = app.emit(CHANGED, ());
+            let draft = serde_json::from_value::<Draft>(r.draft);
+            let result = match &draft {
+                Ok(d) => deliver(&s, a, d, r.draft_id.as_deref()).await,
+                Err(e) => Err(anyhow::anyhow!("{e}")),
+            };
+            match result {
+                Ok(()) => {
+                    db::finish_scheduled(&a.db(), r.id)?;
+                    if let Ok(d) = &draft {
+                        refresh_after_send(app, a, d).await;
+                    }
+                    let _ = app.emit("scheduled-sent", ());
+                }
+                // The draft was sent or deleted elsewhere, or by an earlier attempt whose answer was lost.
+                Err(e) if gmail::is_not_found(&e) => db::finish_scheduled(&a.db(), r.id)?,
+                Err(e) => {
+                    db::release(&a.db(), r.id, &format!("{e:#}"))?;
+                    let _ = app.emit(CHANGED, ());
+                    first_error.get_or_insert(e);
+                    continue;
+                }
+            }
+            let _ = app.emit(CHANGED, ());
         }
-        let _ = app.emit(CHANGED, ());
     }
     first_error.map_or(Ok(()), Err)
 }
