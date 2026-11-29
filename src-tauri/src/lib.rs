@@ -1475,8 +1475,13 @@ async fn add_account(app: AppHandle, s: tauri::State<'_, State>) -> R<String> {
     }
     .profile()
     .await?;
+    // Its Keychain item holds that account's IMAP password: the Google token would overwrite it and then be sent to
+    // the mail server as the password.
     if s.account(&email).is_ok_and(|a| a.imap.is_some()) {
-        return Err(anyhow::anyhow!("{email} is already signed in with IMAP").into());
+        return Err(anyhow::anyhow!(
+            "{email} is already here as an IMAP account. Sign it out in Settings → Accounts first to use it with Google."
+        )
+        .into());
     }
     auth::store_refresh(&email, &refresh)?;
     let account = match s.account(&email) {
@@ -2980,11 +2985,16 @@ async fn attachment_data(
 }
 
 /// The attachment's name reduced to a plain file name, so it can't point outside the folder.
+fn is_format_char(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
 fn safe_filename(name: &str) -> String {
     let name: String = name
         .chars()
         .map(|c| {
-            if "/\\:".contains(c) || c.is_control() {
+            // Bidi overrides (U+202E…) and other format characters can make "gpj.exe" read as "exe.jpg".
+            if "/\\:".contains(c) || c.is_control() || is_format_char(c) {
                 '_'
             } else {
                 c
@@ -3910,6 +3920,7 @@ mod tests {
         assert_eq!(safe_filename("../../etc/passwd"), "_.._etc_passwd");
         assert_eq!(safe_filename(".hidden"), "hidden");
         assert_eq!(safe_filename("  "), "attachment");
+        assert_eq!(safe_filename("invoice\u{202E}gpj.exe"), "invoice_gpj.exe");
         let dir = std::env::temp_dir().join(format!("shift-dl-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.pdf"), "x").unwrap();
