@@ -664,7 +664,8 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     if (!s) return true;
     void prepare(s, async () => {
       const found = await lookup;
-      if (!found || found[1] !== m.id) {
+      // Gmail gives a draft a new message id on every save, so the id only picks between several drafts in a thread.
+      if (!found || (drafts.length !== 1 && found[1] !== m.id)) {
         if (state === s) view.error(`Couldn't find this draft ${view.where()}; saving makes a new one.`);
         return;
       }

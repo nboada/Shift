@@ -492,6 +492,17 @@ test("a reopened draft waits for its Gmail draft id before saving, and picks up 
   expect(bcc).toBe("boss@example.net");
 });
 
+test("a thread's only draft keeps its Gmail draft id after the message id changes", async () => {
+  const { backend, ui, compose } = setup(fakeMail({ threads: [{ id: "t9", account: ME } as never] }));
+  backend.threads.set("t9", [message({ id: "stale", draft: true, sender: ME, recipients: "ben@example.net" })]);
+  backend.found.set("t9", ["r-42", "fresh", ""]);
+  await compose.openDraft("t9", () => {});
+  ui.type({ body: "Edited" });
+  compose.touch();
+  await compose.save();
+  expect(backend.of("save_draft")[0].args.draftId).toBe("r-42");
+});
+
 test("changing the From account moves the draft to that account", async () => {
   const { backend, ui, compose } = setup();
   await compose.write();
