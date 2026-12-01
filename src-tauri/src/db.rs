@@ -693,16 +693,6 @@ pub fn delete_label(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// When a thread's latest sent or received message arrived (ms), if it's cached. Drafts don't count: each autosave
-/// would look like a new message.
-pub fn thread_date(conn: &Connection, id: &str) -> Result<Option<i64>> {
-    Ok(conn.query_row(
-        "SELECT max(date) FROM messages WHERE thread_id = ?1 AND draft = 0",
-        [id],
-        |r| r.get(0),
-    )?)
-}
-
 pub fn thread_label_ids(conn: &Connection, id: &str) -> Result<Vec<String>> {
     let mut st = conn.prepare_cached("SELECT label_id FROM thread_labels WHERE thread_id = ?1")?;
     let rows = st.query_map([id], |r| r.get(0))?;

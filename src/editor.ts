@@ -173,8 +173,11 @@ export function createEditor(
     const b = editor.view.coordsAtPos(to);
     const x = (a.left + b.right) / 2 - bar.offsetWidth / 2;
     const above = a.top - bar.offsetHeight - 8;
-    bar.style.left = `${Math.max(8, Math.min(x, window.innerWidth - bar.offsetWidth - 8))}px`;
-    bar.style.top = `${above > 8 ? above : b.bottom + 8}px`;
+    // The composer's drag `translate` makes it the containing block of this fixed bar, so measure where 0,0 lands.
+    bar.style.left = bar.style.top = "0px";
+    const origin = bar.getBoundingClientRect();
+    bar.style.left = `${Math.max(8, Math.min(x, window.innerWidth - bar.offsetWidth - 8)) - origin.left}px`;
+    bar.style.top = `${(above > 8 ? above : b.bottom + 8) - origin.top}px`;
   }
 
   function openLink() {

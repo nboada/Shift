@@ -30,6 +30,17 @@ const B64: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
+/// What changed since a history cursor.
+#[derive(Debug)]
+pub struct History {
+    /// Every conversation with any change, in the order Gmail listed them.
+    pub threads: Vec<String>,
+    /// Conversations that got a new message (drafts aside), however it later reaches the cache.
+    pub new_mail: Vec<String>,
+    /// The cursor to continue from.
+    pub id: String,
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Thread {
@@ -553,8 +564,13 @@ impl Gmail<'_> {
     }
 
     /// Thread ids touched since `start`, plus the new history id. Err(not found) means resync.
-    pub async fn history(&self, start: &str) -> Result<(Vec<String>, String)> {
-        let mut ids = Vec::new();
+    pub async fn history(&self, start: &str) -> Result<History> {
+        let push = |ids: &mut Vec<String>, t: &str| {
+            if !ids.iter().any(|i| i == t) {
+                ids.push(t.to_string());
+            }
+        };
+        let (mut threads, mut new_mail) = (Vec::new(), Vec::new());
         let mut page = String::new();
         loop {
             let mut query = vec![("startHistoryId", start)];
@@ -564,16 +580,30 @@ impl Gmail<'_> {
             let v: Value = self.get("/history", &query).await?;
             for h in v["history"].as_array().into_iter().flatten() {
                 for m in h["messages"].as_array().into_iter().flatten() {
-                    if let Some(t) = m["threadId"].as_str()
-                        && !ids.iter().any(|i| i == t)
-                    {
-                        ids.push(t.to_string());
+                    if let Some(t) = m["threadId"].as_str() {
+                        push(&mut threads, t);
+                    }
+                }
+                for added in h["messagesAdded"].as_array().into_iter().flatten() {
+                    let m = &added["message"];
+                    let draft = m["labelIds"]
+                        .as_array()
+                        .is_some_and(|l| l.iter().any(|l| l == "DRAFT"));
+                    if let Some(t) = m["threadId"].as_str().filter(|_| !draft) {
+                        push(&mut new_mail, t);
                     }
                 }
             }
             match v["nextPageToken"].as_str() {
                 Some(t) => page = t.into(),
-                None => return Ok((ids, v["historyId"].as_str().unwrap_or(start).into())),
+                None => {
+                    let id = v["historyId"].as_str().unwrap_or(start).into();
+                    return Ok(History {
+                        threads,
+                        new_mail,
+                        id,
+                    });
+                }
             }
         }
     }

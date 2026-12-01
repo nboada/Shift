@@ -1182,6 +1182,7 @@ button.primary.small { padding: 5px 12px; font-size: 12.5px; }
 .format-bar button { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 6px; font-size: 16px; color: var(--muted); }
 .format-bar button:hover { background: var(--hover); color: var(--text); }
 .format-bar button.on { background: var(--selected); color: var(--accent); }
+.format-bar .format-ai i { color: var(--brand); }
 .format-sep { width: 1px; height: 16px; margin: 0 3px; background: var(--card-line); }
 .format-bar input { display: none; width: 280px; padding: 4px 8px; border: 0; outline: 0; background: none; color: var(--text); font: inherit; font-size: 13px; }
 .format-bar.linking button, .format-bar.linking .format-sep { display: none; }

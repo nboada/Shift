@@ -1798,6 +1798,7 @@ async function aiWrite(run: () => Promise<string>, range: { from: number; to: nu
     if (offset < range.to) replaced.push(editor.view.dom.children[i] as HTMLElement);
   });
   const writing = (on: boolean) => {
+    if (on) $("#format-bar").hidden = true;
     $("#ai-skeleton").hidden = !on;
     $("#compose-body").classList.toggle("ai-writing", on);
     replaced.forEach((el) => el.classList.toggle("ai-replacing", on));
@@ -1830,9 +1831,9 @@ function aiDraftReply() {
   return aiWrite(() => compose.aiReply(own.text), own);
 }
 
-$("#ai-write").addEventListener("click", () => {
+/** The Write with AI menu, under `anchor`: the button by the editor, or the AI button on the selection's format bar. */
+function openAiMenu(anchor: HTMLElement) {
   const state = compose.state;
-  const anchor = $<HTMLButtonElement>("#ai-write");
   if (!state) return;
   if (menuAnchor === anchor && !menu.hidden) return closeMenu();
   const own = ownText(editor);
@@ -1869,7 +1870,9 @@ $("#ai-write").addEventListener("click", () => {
   // The button sits at the bottom of the composer: open upward when there's no room below.
   if (r.bottom + 6 + menu.offsetHeight > window.innerHeight - 8)
     menu.style.top = `${Math.max(8, r.top - menu.offsetHeight - 6)}px`;
-});
+}
+$("#ai-write").addEventListener("click", (e) => openAiMenu(e.currentTarget as HTMLElement));
+$("#format-ai").addEventListener("click", (e) => openAiMenu(e.currentTarget as HTMLElement));
 
 function editScheduled(id: string) {
   return compose.editScheduled(id);

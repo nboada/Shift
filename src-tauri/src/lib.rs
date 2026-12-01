@@ -753,7 +753,8 @@ async fn sync_account(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
     match history {
         None => full_sync(a, &g).await?,
         Some(h) => match g.history(&h).await {
-            Ok((mut ids, new_id)) => {
+            Ok(h) => {
+                let mut ids = h.threads;
                 changed = !ids.is_empty();
                 // A burst (a day offline, a bulk action elsewhere) is fetched over several ticks: what doesn't fit
                 // this tick's budget joins the backfill queue, which already persists and retries.
@@ -762,12 +763,6 @@ async fn sync_account(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
                     enqueue(a, ids.split_off(jobs.len()))?;
                 }
                 budget -= cost;
-                let before = {
-                    let c = a.db();
-                    ids.iter()
-                        .map(|id| db::thread_date(&c, id))
-                        .collect::<anyhow::Result<Vec<_>>>()?
-                };
                 let mut failed = fetch(app, a, &g, jobs).await;
                 // An expired token: refresh it and replay this history (sync_all). Anything else that failed is
                 // fetched again from the backfill queue, so one bad thread can't hold the cursor back every tick.
@@ -775,16 +770,10 @@ async fn sync_account(app: &AppHandle, a: &Account) -> anyhow::Result<()> {
                     return Err(failed.swap_remove(i).1);
                 }
                 enqueue(a, failed.into_iter().map(|(id, _)| id).collect())?;
-                db::set_meta(&a.db(), "history_id", &new_id)?;
-                let grew: Vec<String> = {
-                    let c = a.db();
-                    ids.into_iter()
-                        .zip(before)
-                        .filter(|(id, was)| db::thread_date(&c, id).ok().flatten() > *was)
-                        .map(|(id, _)| id)
-                        .collect()
-                };
-                if let Err(e) = move_follow_ups(app, a, &g, &grew).await {
+                db::set_meta(&a.db(), "history_id", &h.id)?;
+                // From history, not from the cache growing: a send, opening the conversation or body prefetch can
+                // bring the new message in before this fetch does.
+                if let Err(e) = move_follow_ups(app, a, &g, &h.new_mail).await {
                     eprintln!("{} follow-ups: {e:#}", a.email);
                 }
                 if changed {
