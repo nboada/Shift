@@ -258,6 +258,43 @@ mod tests {
     }
 
     #[test]
+    fn history_tells_new_mail_apart_from_other_changes() {
+        run(async {
+            let _fake = start(|_, _| {
+                let added = |id: &str, thread: &str, labels: &[&str]| {
+                    serde_json::json!({
+                        "messages": [{ "id": id, "threadId": thread }],
+                        "messagesAdded": [{ "message": { "id": id, "threadId": thread, "labelIds": labels } }],
+                    })
+                };
+                ok(serde_json::json!({
+                    "history": [
+                        added("m1", "t1", &["INBOX", "UNREAD"]),
+                        added("m2", "t2", &["DRAFT"]),
+                        { "messages": [{ "id": "m3", "threadId": "t3" }],
+                          "labelsAdded": [{ "message": { "id": "m3", "threadId": "t3" }, "labelIds": ["Label_1"] }] },
+                        added("m4", "t1", &["SENT"]),
+                    ],
+                    "historyId": "9",
+                }))
+            });
+            let http = reqwest::Client::new();
+            let g = Gmail {
+                http: &http,
+                token: "t",
+            };
+            let h = g.history("5").await.unwrap();
+            assert_eq!(h.threads, ["t1", "t2", "t3"]);
+            assert_eq!(
+                h.new_mail,
+                ["t1"],
+                "drafts and label changes aren't new mail"
+            );
+            assert_eq!(h.id, "9");
+        });
+    }
+
+    #[test]
     fn rate_limits_are_retried_and_an_expired_history_says_so() {
         run(async {
             let fake = start(|r, earlier| {
