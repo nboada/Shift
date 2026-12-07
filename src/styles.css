@@ -886,6 +886,8 @@ body.resizing iframe { pointer-events: none; }
 .attachment-size { color: var(--muted); font-size: 12px; flex: none; }
 .attachment-remove { display: grid; place-items: center; width: 22px; height: 22px; margin-right: 4px; border-radius: 50%; font-size: 10px; color: var(--muted); }
 .attachment-remove:hover { background: var(--hover); color: var(--text); }
+.attachment-preview { display: grid; place-items: center; width: 24px; height: 24px; margin-right: 4px; border-radius: 6px; font-size: 15px; color: var(--muted); }
+.attachment-preview:hover { background: var(--hover); color: var(--text); }
 .compose-files { flex: none; padding: 8px 16px; }
 .compose-files .attachment-open:hover { background: none; }
 .compose-form.dropping { box-shadow: inset 0 0 0 2px var(--accent); }

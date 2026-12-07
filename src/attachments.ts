@@ -61,13 +61,14 @@ export function readFile(file: File): Promise<OutFile> {
   });
 }
 
-/** One attachment chip: icon, name and size. `data` attributes say which file it is. */
+/** One attachment chip: icon, name and size. `data` attributes say which file it is. `preview` adds a Quick Look button. */
 export function attachmentButton(
   icon: string,
   name: string,
   size: number,
   data: Record<string, string | number>,
   removable = false,
+  preview = false,
 ) {
   const attrs = Object.entries(data)
     .map(([k, v]) => `data-${k}="${esc(String(v))}"`)
@@ -77,6 +78,7 @@ export function attachmentButton(
   return `<span class="attachment" ${attrs}>
     ${open} class="attachment-open" title="${esc(name)}"><i class="${iconClass(icon)}"></i>
       <span class="attachment-name">${esc(name)}</span><span class="attachment-size">${formatSize(size)}</span>${close}
+    ${preview ? `<button type="button" class="attachment-preview" title="Quick Look (Space)" aria-label="Preview ${esc(name)}"><i class="${iconClass("eye")}"></i></button>` : ""}
     ${removable ? `<button type="button" class="attachment-remove" aria-label="Remove ${esc(name)}"><i class="ti ti-x"></i></button>` : ""}
   </span>`;
 }

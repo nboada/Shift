@@ -3179,6 +3179,44 @@ async fn open_attachment(
     Ok(path.display().to_string())
 }
 
+/// Where previewed attachments are written: a private cache folder, emptied at launch and after each preview.
+fn preview_dir(app: &AppHandle) -> anyhow::Result<PathBuf> {
+    Ok(app.path().app_cache_dir()?.join("previews"))
+}
+
+/// Shows an attachment in Quick Look without saving it to Downloads.
+#[tauri::command]
+async fn preview_attachment(
+    app: AppHandle,
+    s: tauri::State<'_, State>,
+    account: String,
+    message: String,
+    idx: i64,
+) -> R<()> {
+    let (name, bytes) = attachment_bytes(&s, &account, &message, idx).await?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    // A folder per preview keeps the file's own name, which Quick Look shows as the title.
+    let dir = preview_dir(&app)?.join(nanos.to_string());
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(safe_filename(&name));
+    std::fs::write(&path, bytes)?;
+    // shortcut: qlmanage titles its window "[DEBUG] name" and runs as its own process; use QLPreviewPanel in-app if
+    // that bothers anyone.
+    let mut child = std::process::Command::new("/usr/bin/qlmanage")
+        .arg("-p")
+        .arg(&path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(dir);
+    });
+    Ok(())
+}
+
 /// People you've emailed or heard from whose name or address contains `query`, most frequent first.
 fn rank_contacts(headers: &[String], query: &str, me: &[String]) -> Vec<String> {
     let q = query.trim().to_lowercase();
@@ -3343,6 +3381,10 @@ pub fn run() {
             }
             #[cfg(target_os = "macos")]
             allow_test_banner();
+            // Previews left behind by a quit while Quick Look was open.
+            if let Ok(dir) = preview_dir(app.handle()) {
+                let _ = std::fs::remove_dir_all(dir);
+            }
             // Rewrites a login item saved by 0.2.0 and earlier, which had no bundle id and showed as the developer's name.
             #[cfg(desktop)]
             if !demo && !cfg!(debug_assertions)
@@ -3515,6 +3557,7 @@ pub fn run() {
             reschedule,
             attachment_data,
             open_attachment,
+            preview_attachment,
             set_settings,
             cloud::cloud_status,
             cloud::set_cloud_sync,

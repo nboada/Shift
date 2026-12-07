@@ -64,6 +64,7 @@ fn main() {
             "reschedule",
             "attachment_data",
             "open_attachment",
+            "preview_attachment",
             "set_settings",
             "cloud_status",
             "set_cloud_sync",

@@ -368,13 +368,20 @@ export function attachmentStrip(m: Message, account: string) {
   if (!files.length) return "";
   return `<div class="attachments message-files">${files
     .map((a) =>
-      attachmentButton(fileIcon(a.mime, a.filename), a.filename || "attachment", a.size, {
-        account,
-        message: m.id,
-        idx: a.idx,
-        name: a.filename || "attachment",
-        mime: a.mime,
-      }),
+      attachmentButton(
+        fileIcon(a.mime, a.filename),
+        a.filename || "attachment",
+        a.size,
+        {
+          account,
+          message: m.id,
+          idx: a.idx,
+          name: a.filename || "attachment",
+          mime: a.mime,
+        },
+        false,
+        !IS_IOS,
+      ),
     )
     .join("")}</div>`;
 }
@@ -568,9 +575,26 @@ export function wireReader(
     }
   });
 
+  const preview = async (el: HTMLElement) => {
+    const { account, message, idx } = el.dataset;
+    try {
+      await invoke("preview_attachment", { account, message, idx: Number(idx) });
+    } catch (err) {
+      toast(String(err), { kind: "error" });
+    }
+  };
+  // Space on a focused file previews it, as in Finder.
+  container.addEventListener("keydown", (e) => {
+    const el = (e.target as Element).closest<HTMLElement>(".message-files .attachment");
+    if (!el || IS_IOS || e.key !== " " || e.metaKey || e.ctrlKey || e.altKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void preview(el);
+  });
   container.addEventListener("click", async (e) => {
     const el = (e.target as Element).closest<HTMLElement>(".message-files .attachment");
     if (!el) return;
+    if ((e.target as Element).closest(".attachment-preview")) return void preview(el);
     const { account, message, idx, name, mime } = el.dataset;
     try {
       // iOS has no Downloads folder: hand the file to the share sheet, which previews it and offers Save to Files.

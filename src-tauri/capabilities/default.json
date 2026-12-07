@@ -63,6 +63,7 @@
     "allow-reschedule",
     "allow-attachment-data",
     "allow-open-attachment",
+    "allow-preview-attachment",
     "allow-set-settings",
     "allow-set-ai-key",
     "allow-has-ai-key",
