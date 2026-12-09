@@ -1019,6 +1019,7 @@ pub fn missing_bodies(conn: &Connection, label: &str, limit: usize) -> Result<Ve
 }
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(Default))]
 pub struct MessageRow {
     pub id: String,
     pub(crate) sender: String,
@@ -1027,18 +1028,18 @@ pub struct MessageRow {
     pub(crate) date: i64,
     pub(crate) subject: String,
     pub(crate) message_id: String,
-    refs: String,
+    pub(crate) refs: String,
     pub html: Option<String>,
     pub(crate) text: Option<String>,
     /// Where replies go, when the sender set it (mailing lists, help desks); empty otherwise.
-    reply_to: String,
+    pub(crate) reply_to: String,
     /// An unsent draft of the user's, which the reader marks and offers to edit or delete.
     pub(crate) draft: bool,
     pub attachments: Vec<AttachmentRow>,
     /// The calendar event, when the email is an invite or an answer to one.
     pub invite: Option<crate::invite::Invite>,
     /// The one-time code in the email, while it's fresh.
-    code: Option<String>,
+    pub(crate) code: Option<String>,
 }
 
 #[derive(Serialize, Debug)]

@@ -429,6 +429,165 @@ struct ModifyOut {
     error: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema, Default)]
+struct Compose {
+    /// Recipients, comma-separated. On a reply, defaults to whoever the last message came from.
+    to: Option<String>,
+    cc: Option<String>,
+    bcc: Option<String>,
+    /// On a reply, defaults to the conversation's subject with "Re: ".
+    subject: Option<String>,
+    /// Plain text; the account's signature is added.
+    body: String,
+    /// Makes it a reply to this conversation's last message.
+    thread_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CreateDraft {
+    /// Email address of the account to write from.
+    account: String,
+    #[serde(flatten)]
+    email: Compose,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct UpdateDraft {
+    account: String,
+    draft_id: String,
+    #[serde(flatten)]
+    email: Compose,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct DeleteDraft {
+    account: String,
+    draft_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SendRequest {
+    /// Email address of the account to send from.
+    account: String,
+    /// A draft to send: its content is replaced by these fields first.
+    draft_id: Option<String>,
+    #[serde(flatten)]
+    email: Compose,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ScheduleRequest {
+    account: String,
+    draft_id: Option<String>,
+    /// When to send it, RFC 3339 (for example 2026-12-10T09:00:00+11:00).
+    send_at: String,
+    #[serde(flatten)]
+    email: Compose,
+}
+
+/// The composer's `ReplyContext` (src/core/composer.ts), so the Scheduled list reopens a reply as one.
+#[derive(Serialize)]
+struct ReplyContext {
+    thread_id: String,
+    in_reply_to: String,
+    references: String,
+}
+
+struct ReplyFields {
+    to: String,
+    subject: String,
+    in_reply_to: String,
+    references: String,
+}
+
+/// Addressing and threading for a reply to `last`, as the composer's Reply fills them in.
+fn reply_fields(last: &db::MessageRow, me: &str) -> ReplyFields {
+    let mine = crate::parse_addresses(&last.sender)
+        .first()
+        .is_some_and(|(_, address)| address.eq_ignore_ascii_case(me));
+    let to = if mine {
+        &last.recipients
+    } else if last.reply_to.is_empty() {
+        &last.sender
+    } else {
+        &last.reply_to
+    };
+    let subject = if last
+        .subject
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("re:"))
+    {
+        last.subject.clone()
+    } else {
+        format!("Re: {}", last.subject)
+    };
+    ReplyFields {
+        to: to.clone(),
+        subject,
+        in_reply_to: last.message_id.clone(),
+        references: format!("{} {}", last.refs, last.message_id)
+            .trim()
+            .to_owned(),
+    }
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// The body with `account`'s signature, mirroring `signatureFor` in src/settings.ts: the text, and the HTML version
+/// when the signature is HTML.
+fn with_signature(
+    body: &str,
+    settings: &serde_json::Value,
+    account: &str,
+) -> (String, Option<String>) {
+    let own = &settings["accounts"][account]["signature"];
+    let composer = &settings["composer"];
+    let (mode, text, html) = if own.is_object() {
+        (&own["mode"], &own["text"], &own["html"])
+    } else {
+        (
+            &composer["signatureMode"],
+            &composer["signature"],
+            &composer["signatureHtml"],
+        )
+    };
+    let field = |v: &serde_json::Value| v.as_str().unwrap_or_default().trim().to_owned();
+    if mode.as_str() == Some("html") {
+        let html = field(html);
+        if html.is_empty() {
+            return (body.to_owned(), None);
+        }
+        let lines: Vec<String> = body.lines().map(escape_html).collect();
+        return (
+            body.to_owned(),
+            Some(format!("{}<div>{html}</div>", lines.join("<br>"))),
+        );
+    }
+    match field(text) {
+        t if t.is_empty() => (body.to_owned(), None),
+        t => (format!("{body}\n\n-- \n{t}"), None),
+    }
+}
+
+/// `DEFAULTS.composer.undoSendSeconds` in src/settings.ts.
+const UNDO_SEND_SECONDS: f64 = 3.0;
+/// A send from Claude waits at least this long, so it can be cancelled from the Scheduled list.
+const MIN_SEND_DELAY_SECONDS: f64 = 10.0;
+
+/// When a send from Claude goes out: the Undo send delay, but never under ten seconds.
+fn send_at(settings: &serde_json::Value, now_ms: i64) -> i64 {
+    let secs = settings["composer"]["undoSendSeconds"]
+        .as_f64()
+        .unwrap_or(UNDO_SEND_SECONDS)
+        .max(MIN_SEND_DELAY_SECONDS);
+    now_ms + (secs * 1000.0) as i64
+}
+
 const SYSTEM_LABELS: [&str; 6] = ["INBOX", "UNREAD", "STARRED", "TRASH", "SPAM", "IMPORTANT"];
 
 /// An id first, then a name ignoring case.
@@ -698,9 +857,197 @@ impl<R: Runtime> Shift<R> {
             "messages": messages,
         }))
     }
+
+    #[tool(
+        description = "Saves a new draft to the account's Drafts, with its signature; with `thread_id` it's a reply to that conversation. Returns its `draft_id`."
+    )]
+    async fn create_draft(
+        &self,
+        Parameters(p): Parameters<CreateDraft>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (draft, _) = self.draft(&p.account, &p.email).await.map_err(tool_err)?;
+        let id = self.save(&p.account, draft, None).await?;
+        json(&serde_json::json!({ "draft_id": id }))
+    }
+
+    #[tool(
+        description = "Replaces a draft's content with these fields. Returns its `draft_id`, which may change: use the new one."
+    )]
+    async fn update_draft(
+        &self,
+        Parameters(p): Parameters<UpdateDraft>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (draft, _) = self.draft(&p.account, &p.email).await.map_err(tool_err)?;
+        let id = self.save(&p.account, draft, Some(p.draft_id)).await?;
+        json(&serde_json::json!({ "draft_id": id }))
+    }
+
+    #[tool(description = "Deletes a draft.")]
+    async fn delete_draft(
+        &self,
+        Parameters(p): Parameters<DeleteDraft>,
+    ) -> Result<CallToolResult, ErrorData> {
+        crate::delete_draft(
+            self.app.clone(),
+            self.app.state::<State>(),
+            p.account,
+            p.draft_id,
+        )
+        .await
+        .map_err(|e| tool_err(e.0))?;
+        json(&serde_json::json!({ "ok": true }))
+    }
+
+    #[tool(
+        description = "Sends an email (a reply with `thread_id`). It doesn't go out at once: it's saved to Drafts and scheduled at least ten seconds ahead (the user's Undo send delay), and until then the user can cancel it from Shift's Scheduled list."
+    )]
+    async fn send(
+        &self,
+        Parameters(p): Parameters<SendRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let at = send_at(
+            &settings::load(&self.app.state::<State>().dir),
+            crate::now_ms(),
+        );
+        self.schedule(&p.account, &p.email, p.draft_id, at).await
+    }
+
+    #[tool(
+        description = "Send later: saves the email to Drafts and sends it at `send_at`, which must be in the future. Until then the user can change or cancel it from Shift's Scheduled list."
+    )]
+    async fn schedule_send(
+        &self,
+        Parameters(p): Parameters<ScheduleRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let at = p
+            .send_at
+            .parse::<jiff::Timestamp>()
+            .map_err(|e| tool_err(format!("send_at isn't an RFC 3339 time: {e}")))?
+            .as_millisecond();
+        if at <= crate::now_ms() {
+            return Err(tool_err("send_at must be in the future"));
+        }
+        self.schedule(&p.account, &p.email, p.draft_id, at).await
+    }
 }
 
 impl<R: Runtime> Shift<R> {
+    /// The email as the composer would send it, and the reply context when it answers a conversation.
+    async fn draft(
+        &self,
+        account: &str,
+        c: &Compose,
+    ) -> anyhow::Result<(crate::Draft, Option<ReplyContext>)> {
+        let s = self.app.state::<State>();
+        let prefs = settings::load(&s.dir);
+        let reply = match c.thread_id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => {
+                let messages = crate::thread(self.app.state::<State>(), account.into(), id.into())
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.0))?;
+                let last = messages
+                    .iter()
+                    .rfind(|m| !m.draft)
+                    .with_context(|| format!("No message to reply to in thread {id}"))?;
+                Some((id, reply_fields(last, &s.account(account)?.email)))
+            }
+            None => None,
+        };
+        let (body, html) = with_signature(&c.body, &prefs, account);
+        let from_name = prefs["accounts"][account]["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned);
+        let draft = crate::Draft {
+            to: c
+                .to
+                .clone()
+                .or_else(|| reply.as_ref().map(|(_, r)| r.to.clone()))
+                .unwrap_or_default(),
+            cc: c.cc.clone().unwrap_or_default(),
+            bcc: c.bcc.clone().unwrap_or_default(),
+            subject: c
+                .subject
+                .clone()
+                .or_else(|| reply.as_ref().map(|(_, r)| r.subject.clone()))
+                .unwrap_or_default(),
+            body,
+            html,
+            from_name,
+            thread_id: reply.as_ref().map(|(id, _)| (*id).to_owned()),
+            in_reply_to: reply.as_ref().map(|(_, r)| r.in_reply_to.clone()),
+            references: reply.as_ref().map(|(_, r)| r.references.clone()),
+            ..Default::default()
+        };
+        let context = reply.map(|(id, r)| ReplyContext {
+            thread_id: id.to_owned(),
+            in_reply_to: r.in_reply_to,
+            references: r.references,
+        });
+        Ok((draft, context))
+    }
+
+    async fn save(
+        &self,
+        account: &str,
+        draft: crate::Draft,
+        draft_id: Option<String>,
+    ) -> Result<String, ErrorData> {
+        crate::save_draft(self.app.state::<State>(), account.into(), draft, draft_id)
+            .await
+            .map_err(|e| tool_err(e.0))
+    }
+
+    /// Saves the email to Drafts, then hands it to Send later; nothing here sends it directly.
+    async fn schedule(
+        &self,
+        account: &str,
+        c: &Compose,
+        draft_id: Option<String>,
+        at: i64,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (draft, context) = self.draft(account, c).await.map_err(tool_err)?;
+        if !crate::has_recipients(&draft) {
+            return Err(tool_err("Add at least one recipient"));
+        }
+        let paragraphs: String = draft
+            .body
+            .split('\n')
+            .map(|l| format!("<p>{}</p>", escape_html(l)))
+            .collect();
+        let ui = serde_json::json!({
+            "fields": {
+                "to": draft.to,
+                "cc": draft.cc,
+                "bcc": draft.bcc,
+                "subject": draft.subject,
+                "body": paragraphs,
+            },
+            "opts": {
+                "title": if context.is_some() { "Reply" } else { "New Email" },
+                "context": context,
+            },
+        });
+        let json_draft = serde_json::to_value(&draft).map_err(tool_err)?;
+        let draft_id = self.save(account, draft, draft_id).await?;
+        let id = crate::schedule_send(
+            self.app.clone(),
+            self.app.state::<State>(),
+            account.into(),
+            json_draft,
+            Some(draft_id),
+            at,
+            ui,
+        )
+        .map_err(|e| tool_err(e.0))?;
+        json(&serde_json::json!({
+            "scheduled_id": id,
+            "send_at": rfc3339(at),
+            "note": "Cancel from Shift's Scheduled list before then",
+        }))
+    }
+
     async fn modify_account(
         &self,
         p: &ModifyRequest,
@@ -1169,5 +1516,162 @@ mod tests {
             ..Default::default()
         };
         assert!(label_changes(&req, &[]).is_err());
+    }
+
+    #[test]
+    fn reply_fields_follow_the_thread() {
+        let last = db::MessageRow {
+            sender: "A <a@x>".into(),
+            recipients: "me@x".into(),
+            subject: "Hi".into(),
+            message_id: "<2>".into(),
+            refs: "<1>".into(),
+            ..Default::default()
+        };
+        let r = reply_fields(&last, "me@x");
+        assert_eq!(r.to, "A <a@x>");
+        assert_eq!(r.subject, "Re: Hi");
+        assert_eq!(r.in_reply_to, "<2>");
+        assert_eq!(r.references, "<1> <2>");
+        let again = db::MessageRow {
+            subject: "RE: Hi".into(),
+            ..last
+        };
+        assert_eq!(reply_fields(&again, "me@x").subject, "RE: Hi");
+    }
+
+    #[test]
+    fn reply_to_own_message_goes_to_its_recipients() {
+        let last = db::MessageRow {
+            sender: "Me <Me@x>".into(),
+            recipients: "b@x, c@x".into(),
+            reply_to: "list@x".into(),
+            ..Default::default()
+        };
+        assert_eq!(reply_fields(&last, "me@x").to, "b@x, c@x");
+    }
+
+    #[test]
+    fn text_signature_is_appended() {
+        let prefs =
+            serde_json::json!({ "composer": { "signature": "Nic ", "signatureMode": "text" } });
+        let (text, html) = with_signature("Hello", &prefs, demo::EMAIL);
+        assert!(text.ends_with("\n\n-- \nNic"), "{text:?}");
+        assert!(html.is_none());
+        let empty =
+            serde_json::json!({ "composer": { "signature": "  ", "signatureMode": "text" } });
+        assert_eq!(with_signature("Hello", &empty, demo::EMAIL).0, "Hello");
+    }
+
+    #[test]
+    fn account_html_signature_wins() {
+        let prefs = serde_json::json!({
+            "composer": { "signature": "Default", "signatureMode": "text" },
+            "accounts": { "a@x": { "signature": { "mode": "html", "text": "", "html": "<b>Nic</b>" } } }
+        });
+        let (text, html) = with_signature("1 < 2\nbye", &prefs, "a@x");
+        assert_eq!(text, "1 < 2\nbye");
+        assert_eq!(
+            html.as_deref(),
+            Some("1 &lt; 2<br>bye<div><b>Nic</b></div>")
+        );
+    }
+
+    #[test]
+    fn sends_wait_at_least_ten_seconds() {
+        let at = |secs: serde_json::Value| {
+            send_at(
+                &serde_json::json!({ "composer": { "undoSendSeconds": secs } }),
+                1_000,
+            )
+        };
+        assert_eq!(at(0.into()), 11_000);
+        assert_eq!(at(30.into()), 31_000);
+        // DEFAULTS.composer.undoSendSeconds in src/settings.ts is 3, under the floor.
+        assert_eq!(send_at(&serde_json::json!({}), 1_000), 11_000);
+    }
+
+    fn compose(to: Option<&str>) -> Compose {
+        Compose {
+            to: to.map(str::to_owned),
+            subject: Some("S".into()),
+            body: "B".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn send_becomes_a_scheduled_row() {
+        let (app, shift) = shift();
+        let before = crate::now_ms();
+        let out = shift
+            .send(Parameters(SendRequest {
+                account: demo::EMAIL.into(),
+                draft_id: None,
+                email: compose(Some("x@y.test")),
+            }))
+            .await
+            .unwrap();
+        let reply = serde_json::to_value(out).unwrap();
+        let reply: serde_json::Value =
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(reply["scheduled_id"].is_i64(), "{reply}");
+        let a = app.state::<State>().account(demo::EMAIL).unwrap();
+        let rows = db::scheduled(&a.db(), Some(i64::MAX)).unwrap();
+        let row = rows.iter().find(|r| r.draft["subject"] == "S").unwrap();
+        assert!(row.send_at >= before + 10_000);
+        assert_eq!(row.draft_id.as_deref(), Some("demo-draft"));
+        assert_eq!(row.ui["opts"]["context"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn send_without_recipients_is_refused() {
+        let (_app, shift) = shift();
+        let err = shift
+            .send(Parameters(SendRequest {
+                account: demo::EMAIL.into(),
+                draft_id: None,
+                email: compose(None),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message, "Add at least one recipient");
+    }
+
+    #[tokio::test]
+    async fn schedule_send_refuses_the_past() {
+        let (_app, shift) = shift();
+        let err = shift
+            .schedule_send(Parameters(ScheduleRequest {
+                account: demo::EMAIL.into(),
+                draft_id: None,
+                send_at: "2020-01-01T00:00:00Z".into(),
+                email: compose(Some("x@y.test")),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("future"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_reply_draft_carries_the_thread() {
+        let (app, shift) = shift();
+        let a = app.state::<State>().account(demo::EMAIL).unwrap();
+        let id = db::threads(&a.db(), Some("INBOX")).unwrap()[0].id.clone();
+        let (draft, reply) = shift
+            .draft(
+                demo::EMAIL,
+                &Compose {
+                    thread_id: Some(id.clone()),
+                    body: "Thanks".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(draft.thread_id.as_deref(), Some(id.as_str()));
+        assert!(draft.subject.to_lowercase().starts_with("re:"));
+        assert!(!draft.to.is_empty());
+        assert_eq!(reply.unwrap().thread_id, id);
     }
 }
