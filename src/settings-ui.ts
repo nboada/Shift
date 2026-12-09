@@ -1060,7 +1060,7 @@ async function renderMcp(tries = 25) {
     if (tries > 0) setTimeout(() => void renderMcp(tries - 1), 400);
     return;
   }
-  const cmd = `claude mcp add --transport http shift http://127.0.0.1:${st.port}/mcp --header "Authorization: Bearer ${st.token}"`;
+  const cmd = `claude mcp add --scope user --transport http shift http://127.0.0.1:${st.port}/mcp --header "Authorization: Bearer ${st.token}"`;
   box.innerHTML = `<p class="group-note">Paste this in a terminal to connect Claude Code.</p>
     <input type="text" class="mcp-command" readonly value="${esc(cmd)}" aria-label="Connect command" spellcheck="false" />
     <div class="mcp-actions"><button class="secondary" data-cmd="mcp-copy">${iconHtml("copy")} Copy</button>

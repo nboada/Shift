@@ -83,7 +83,7 @@ Spark-style single keys and Apple Mail's ⌘ shortcuts both work, and every acti
 Turn on Settings → AI → Claude → Let Claude use Shift. Shift then listens on `127.0.0.1` only and shows a command like this one to paste in a terminal:
 
 ```sh
-claude mcp add --transport http shift http://127.0.0.1:7431/mcp --header "Authorization: Bearer <token>"
+claude mcp add --scope user --transport http shift http://127.0.0.1:7431/mcp --header "Authorization: Bearer <token>"
 ```
 
 Claude Code can then list, search and read mail, draft, send and organise it in all your accounts while Shift is open. Emails it sends wait in Scheduled for your Undo send time (at least 10 seconds). New token in the same place cuts off every client that has the old one.
