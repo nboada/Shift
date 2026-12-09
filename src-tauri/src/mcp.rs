@@ -397,6 +397,82 @@ struct ReadThread {
     thread_id: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct ThreadRef {
+    /// Email address of the account the thread belongs to.
+    account: String,
+    thread_id: String,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+struct ModifyRequest {
+    threads: Vec<ThreadRef>,
+    /// Label ids or names to add.
+    add_labels: Option<Vec<String>>,
+    /// Label ids or names to remove.
+    remove_labels: Option<Vec<String>>,
+    /// Remove from the Inbox.
+    archive: Option<bool>,
+    /// `true` marks read, `false` marks unread.
+    mark_read: Option<bool>,
+    /// `true` stars, `false` unstars.
+    star: Option<bool>,
+    /// Move to Trash.
+    trash: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ModifyOut {
+    account: String,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+const SYSTEM_LABELS: [&str; 6] = ["INBOX", "UNREAD", "STARRED", "TRASH", "SPAM", "IMPORTANT"];
+
+/// An id first, then a name ignoring case.
+fn find_label<'a>(labels: &'a [db::LabelRow], wanted: &str) -> Option<&'a db::LabelRow> {
+    labels
+        .iter()
+        .find(|l| l.id == wanted)
+        .or_else(|| labels.iter().find(|l| l.name.eq_ignore_ascii_case(wanted)))
+}
+
+/// The label ids to add and to remove on one account.
+fn label_changes(
+    req: &ModifyRequest,
+    user_labels: &[db::LabelRow],
+) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let resolve = |names: &Option<Vec<String>>| -> anyhow::Result<Vec<String>> {
+        names
+            .iter()
+            .flatten()
+            .map(|n| match find_label(user_labels, n) {
+                Some(l) => Ok(l.id.clone()),
+                None if SYSTEM_LABELS.contains(&n.as_str()) => Ok(n.clone()),
+                None => anyhow::bail!("No label \"{n}\" on this account"),
+            })
+            .collect()
+    };
+    let mut add = resolve(&req.add_labels)?;
+    let mut remove = resolve(&req.remove_labels)?;
+    if req.archive == Some(true) {
+        remove.push("INBOX".into());
+    }
+    match req.mark_read {
+        Some(true) => remove.push("UNREAD".into()),
+        Some(false) => add.push("UNREAD".into()),
+        None => {}
+    }
+    match req.star {
+        Some(true) => add.push("STARRED".into()),
+        Some(false) => remove.push("STARRED".into()),
+        None => {}
+    }
+    Ok((add, remove))
+}
+
 fn rfc3339(ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ms).map_or_else(|_| ms.to_string(), |t| t.to_string())
 }
@@ -481,11 +557,7 @@ impl<R: Runtime> Shift<R> {
         let known = std::cell::Cell::new(false);
         let rows = crate::merged_threads(&s, p.accounts.as_deref(), fetch, |c| {
             let labels = db::labels(c)?;
-            let found = labels
-                .iter()
-                .find(|l| l.id == label)
-                .or_else(|| labels.iter().find(|l| l.name.eq_ignore_ascii_case(label)));
-            let Some(found) = found else {
+            let Some(found) = find_label(&labels, label) else {
                 return Ok(Vec::new());
             };
             known.set(true);
@@ -536,6 +608,33 @@ impl<R: Runtime> Shift<R> {
                 .push(ContentBlock::text("IMAP accounts searched locally"));
         }
         Ok(result)
+    }
+
+    #[tool(
+        description = "Change conversations: archive, add or remove labels (by id or name), mark read or unread, star, or move to Trash. Returns one result per account."
+    )]
+    async fn modify_threads(
+        &self,
+        Parameters(p): Parameters<ModifyRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let trash = p.trash == Some(true);
+        let mut by_account: Vec<(&str, Vec<String>)> = Vec::new();
+        for t in &p.threads {
+            match by_account.iter_mut().find(|(a, _)| *a == t.account) {
+                Some((_, ids)) => ids.push(t.thread_id.clone()),
+                None => by_account.push((&t.account, vec![t.thread_id.clone()])),
+            }
+        }
+        let mut out = Vec::new();
+        for (account, ids) in by_account {
+            let done = self.modify_account(&p, account, ids, trash).await;
+            out.push(ModifyOut {
+                account: account.to_string(),
+                ok: done.is_ok(),
+                error: done.err().map(|e| e.to_string()),
+            });
+        }
+        json(&out)
     }
 
     #[tool(
@@ -591,6 +690,32 @@ impl<R: Runtime> Shift<R> {
 }
 
 impl<R: Runtime> Shift<R> {
+    async fn modify_account(
+        &self,
+        p: &ModifyRequest,
+        account: &str,
+        ids: Vec<String>,
+        trash: bool,
+    ) -> anyhow::Result<()> {
+        let s = self.app.state::<State>();
+        let labels = db::labels(&s.account(account)?.db())?;
+        let (add, remove) = label_changes(p, &labels)?;
+        if add.is_empty() && remove.is_empty() && !trash {
+            anyhow::bail!("Nothing to change");
+        }
+        crate::modify_many(
+            self.app.clone(),
+            s,
+            account.to_string(),
+            ids,
+            add,
+            remove,
+            trash,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e.0))
+    }
+
     /// Rows for the client, with each thread's label ids turned into that account's label names.
     fn thread_rows(
         &self,
@@ -939,5 +1064,66 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message.contains("Nonesuch"));
+    }
+
+    fn flags(archive: bool, mark_read: bool, star: bool) -> ModifyRequest {
+        ModifyRequest {
+            archive: Some(archive),
+            mark_read: Some(mark_read),
+            star: Some(star),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn label_changes_map_the_flags() {
+        let (add, remove) = label_changes(&flags(true, true, true), &[]).unwrap();
+        assert_eq!(add, ["STARRED"]);
+        assert_eq!(remove, ["INBOX", "UNREAD"]);
+    }
+
+    #[test]
+    fn unknown_label_name_is_refused() {
+        let req = ModifyRequest {
+            add_labels: Some(vec!["Nope".into()]),
+            ..Default::default()
+        };
+        let err = label_changes(&req, &[]).unwrap_err();
+        assert!(err.to_string().contains("Nope"));
+    }
+
+    #[tokio::test]
+    async fn archives_on_each_account() {
+        let (app, shift) = shift();
+        let s = app.state::<State>();
+        let mut refs = Vec::new();
+        for email in [demo::EMAIL, demo::WORK_EMAIL] {
+            let a = s.account(email).unwrap();
+            let t = db::threads(&a.db(), Some("INBOX")).unwrap();
+            refs.push(ThreadRef {
+                account: email.into(),
+                thread_id: t[0].id.clone(),
+            });
+        }
+        let ids: Vec<_> = refs.iter().map(|r| r.thread_id.clone()).collect();
+        let out = rows(
+            shift
+                .modify_threads(Parameters(ModifyRequest {
+                    threads: refs,
+                    archive: Some(true),
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(out.iter().all(|r| r["ok"] == true), "{out:?}");
+        for (r, id) in out.iter().zip(&ids) {
+            let a = s.account(r["account"].as_str().unwrap()).unwrap();
+            assert!(
+                !db::threads(&a.db(), Some("INBOX"))
+                    .unwrap()
+                    .iter()
+                    .any(|t| &t.id == id)
+            );
+        }
     }
 }

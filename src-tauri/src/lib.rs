@@ -2125,8 +2125,8 @@ async fn push_change(
     clippy::too_many_arguments,
     reason = "the same label operation also needs its durable sequence number"
 )]
-async fn push_queued(
-    app: &AppHandle,
+async fn push_queued<Rt: tauri::Runtime>(
+    app: &AppHandle<Rt>,
     s: &State,
     a: &Account,
     id: &str,
@@ -2163,8 +2163,8 @@ async fn imap_session(a: &Account, cfg: &imap::Config) -> anyhow::Result<imap::S
 
 /// `push_change` for an IMAP account: queued changes (`seq`, thread) made on one connection. One the server can't
 /// be reached for stays queued for the sync; one it refuses is dropped and its conversation shown as the server has it.
-async fn push_imap(
-    app: &AppHandle,
+async fn push_imap<Rt: tauri::Runtime>(
+    app: &AppHandle<Rt>,
     a: &Account,
     cfg: &imap::Config,
     jobs: &[(i64, String)],
@@ -2262,8 +2262,8 @@ async fn send_queued(
 // (an archived conversation comes back with that unseen reply), and one failed batch counts the whole account as
 // failed; switch to threads.modify per thread if that shows up.
 #[tauri::command]
-async fn modify_many(
-    app: AppHandle,
+async fn modify_many<Rt: tauri::Runtime>(
+    app: AppHandle<Rt>,
     s: tauri::State<'_, State>,
     account: String,
     ids: Vec<String>,
@@ -2343,7 +2343,7 @@ async fn apply_remote(
 }
 
 /// Replaces the cached thread with Gmail's copy, undoing a local change Gmail didn't take.
-async fn refetch(app: &AppHandle, a: &Account, g: &Gmail<'_>, id: &str) {
+async fn refetch<Rt: tauri::Runtime>(app: &AppHandle<Rt>, a: &Account, g: &Gmail<'_>, id: &str) {
     let full = db::is_full(&a.db(), id);
     if let Ok(t) = g.thread(id, full).await {
         let _ = db::upsert_thread(&mut a.db(), &t, full);
