@@ -444,6 +444,17 @@ fn label_changes(
     req: &ModifyRequest,
     user_labels: &[db::LabelRow],
 ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    if req.trash == Some(true) {
+        if req.add_labels.is_some()
+            || req.remove_labels.is_some()
+            || req.archive.is_some()
+            || req.mark_read.is_some()
+            || req.star.is_some()
+        {
+            anyhow::bail!("trash can't be combined with other label changes or flags");
+        }
+        return Ok((vec!["TRASH".into()], vec!["INBOX".into(), "SPAM".into()]));
+    }
     let resolve = |names: &Option<Vec<String>>| -> anyhow::Result<Vec<String>> {
         names
             .iter()
@@ -1125,5 +1136,38 @@ mod tests {
                     .any(|t| &t.id == id)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn trash_moves_the_thread_to_trash() {
+        let (app, shift) = shift();
+        let a = app.state::<State>().account(demo::EMAIL).unwrap();
+        let id = db::threads(&a.db(), Some("INBOX")).unwrap()[0].id.clone();
+        let out = rows(
+            shift
+                .modify_threads(Parameters(ModifyRequest {
+                    threads: vec![ThreadRef {
+                        account: demo::EMAIL.into(),
+                        thread_id: id.clone(),
+                    }],
+                    trash: Some(true),
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert_eq!(out[0]["ok"], true, "{out:?}");
+        let c = a.db();
+        let has = |l: &str| db::threads(&c, Some(l)).unwrap().iter().any(|t| t.id == id);
+        assert!(has("TRASH") && !has("INBOX"));
+    }
+
+    #[test]
+    fn trash_with_other_changes_is_refused() {
+        let req = ModifyRequest {
+            trash: Some(true),
+            add_labels: Some(vec!["STARRED".into()]),
+            ..Default::default()
+        };
+        assert!(label_changes(&req, &[]).is_err());
     }
 }
