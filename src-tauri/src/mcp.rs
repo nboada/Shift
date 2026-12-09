@@ -1,17 +1,20 @@
 //! The MCP server: Streamable HTTP on loopback, so Claude can use the mail cache while Shift runs. Off unless
 //! `mcp.enabled` is on; every request needs the bearer token.
 
-use crate::{State, settings};
+use crate::{State, db, settings};
 use anyhow::Context;
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::schemars::{self, JsonSchema};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -314,6 +317,107 @@ struct AccountRow {
     unified: bool,
 }
 
+const DEFAULT_ROWS: u32 = 25;
+const MAX_ROWS: u32 = 100;
+const MAX_TEXT: usize = 20_000;
+
+#[derive(Serialize)]
+struct LabelOut {
+    account: String,
+    id: String,
+    name: String,
+    kind: String,
+    unread: i64,
+}
+
+#[derive(Serialize)]
+struct ThreadOut {
+    account: String,
+    id: String,
+    subject: String,
+    sender: String,
+    snippet: String,
+    date: String,
+    count: i64,
+    unread: bool,
+    starred: bool,
+    labels: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct MessageOut {
+    id: String,
+    from: String,
+    to: String,
+    cc: String,
+    date: String,
+    subject: String,
+    message_id: String,
+    text: String,
+    attachments: Vec<String>,
+    draft: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+struct ListLabels {
+    /// Email addresses of the accounts to read; all accounts in the unified view when left out.
+    accounts: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+struct ListThreads {
+    /// A label id such as INBOX, STARRED or SENT, or a label's name. Defaults to INBOX.
+    label: Option<String>,
+    /// Email addresses of the accounts to read; all accounts in the unified view when left out.
+    accounts: Option<Vec<String>>,
+    /// How many rows to return: 25 by default, 100 at most.
+    limit: Option<u32>,
+    /// Only unread conversations.
+    unread_only: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+struct Search {
+    /// Search text; with `remote` it is Gmail's search syntax.
+    query: String,
+    /// Email addresses of the accounts to search; all accounts in the unified view when left out.
+    accounts: Option<Vec<String>>,
+    /// How many rows to return: 25 by default, 100 at most.
+    limit: Option<u32>,
+    /// Ask Gmail instead of searching the local cache. IMAP accounts are always searched locally.
+    remote: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ReadThread {
+    /// Email address of the account the thread belongs to.
+    account: String,
+    thread_id: String,
+}
+
+fn rfc3339(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms).map_or_else(|_| ms.to_string(), |t| t.to_string())
+}
+
+/// The message as text, cut at `MAX_TEXT` characters.
+fn message_text(m: &db::MessageRow) -> String {
+    let mut text = match m.text.as_deref().filter(|t| !t.trim().is_empty()) {
+        Some(t) => t.to_owned(),
+        None => m
+            .html
+            .as_deref()
+            .map(crate::otp::html_text)
+            .unwrap_or_default(),
+    };
+    if let Some((cut, _)) = text.char_indices().nth(MAX_TEXT) {
+        text.truncate(cut);
+        text.push_str("\n[truncated]");
+    }
+    text
+}
+
 #[tool_router]
 impl<R: Runtime> Shift<R> {
     #[tool(
@@ -337,6 +441,187 @@ impl<R: Runtime> Shift<R> {
             })
             .collect();
         json(&rows)
+    }
+
+    #[tool(
+        description = "Labels (mailboxes and the user's own labels) per account, with their unread counts. A label's `id` or `name` goes into `list_threads`."
+    )]
+    async fn list_labels(
+        &self,
+        Parameters(p): Parameters<ListLabels>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let s = self.app.state::<State>();
+        let mut out = Vec::new();
+        for a in s.scope(p.accounts.as_deref()).map_err(tool_err)? {
+            let labels = db::labels(&a.db()).map_err(tool_err)?;
+            out.extend(labels.into_iter().map(|l| LabelOut {
+                account: a.email.clone(),
+                id: l.id,
+                name: l.name,
+                kind: l.kind,
+                unread: l.unread,
+            }));
+        }
+        json(&out)
+    }
+
+    #[tool(
+        description = "Conversations in a mailbox or label, newest first, from the local cache. 25 rows by default, 100 at most."
+    )]
+    async fn list_threads(
+        &self,
+        Parameters(p): Parameters<ListThreads>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let label = p.label.as_deref().unwrap_or("INBOX");
+        // A system label's id is all capitals; anything else is a label name, resolved per account.
+        let label = if label.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+            label.to_owned()
+        } else {
+            format!("name:{label}")
+        };
+        let limit = p.limit.unwrap_or(DEFAULT_ROWS).min(MAX_ROWS);
+        let unread_only = p.unread_only == Some(true);
+        // Filtering unread happens after the fetch, so it has to look past the first `limit` rows.
+        let fetch = if unread_only { 1000 } else { limit };
+        let rows = crate::threads(
+            self.app.state::<State>(),
+            Some(label),
+            Some(fetch),
+            p.accounts,
+        )
+        .map_err(|e| tool_err(e.0))?;
+        let rows = rows.into_iter().filter(|t| !unread_only || t.unread);
+        json(&self.thread_rows(rows.take(limit as usize))?)
+    }
+
+    #[tool(
+        description = "Search conversations. Searches the local cache by default; with `remote` Gmail accounts are searched by Gmail itself (its search syntax). 25 rows by default, 100 at most."
+    )]
+    async fn search(&self, Parameters(p): Parameters<Search>) -> Result<CallToolResult, ErrorData> {
+        let s = self.app.state::<State>();
+        let limit = p.limit.unwrap_or(DEFAULT_ROWS).min(MAX_ROWS) as usize;
+        let scope = s.scope(p.accounts.as_deref()).map_err(tool_err)?;
+        let (local, remote): (Vec<_>, Vec<_>) = if p.remote == Some(true) {
+            scope
+                .iter()
+                .map(|a| a.email.clone())
+                .partition(|e| s.account(e).is_ok_and(|a| a.imap.is_some()))
+        } else {
+            (scope.iter().map(|a| a.email.clone()).collect(), Vec::new())
+        };
+        let mut rows = Vec::new();
+        if !local.is_empty() {
+            rows.extend(
+                crate::search_local(s.clone(), p.query.clone(), Some(local.clone()))
+                    .map_err(|e| tool_err(e.0))?,
+            );
+        }
+        if !remote.is_empty() {
+            rows.extend(
+                crate::search(s.clone(), self.app.clone(), p.query, Some(remote))
+                    .await
+                    .map_err(|e| tool_err(e.0))?,
+            );
+        }
+        rows.sort_by_key(|t| std::cmp::Reverse(t.date));
+        let mut result = json(&self.thread_rows(rows.into_iter().take(limit))?)?;
+        if p.remote == Some(true) && !local.is_empty() {
+            result
+                .content
+                .push(ContentBlock::text("IMAP accounts searched locally"));
+        }
+        Ok(result)
+    }
+
+    #[tool(
+        description = "A conversation's messages as plain text (each cut at 20,000 characters), with attachment names and whether a message is a draft (`draft_id` then identifies it)."
+    )]
+    async fn read_thread(
+        &self,
+        Parameters(p): Parameters<ReadThread>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let messages = crate::thread(
+            self.app.state::<State>(),
+            p.account.clone(),
+            p.thread_id.clone(),
+        )
+        .await
+        .map_err(|e| tool_err(e.0))?;
+        let draft = if messages.iter().any(|m| m.draft) {
+            crate::find_draft(
+                self.app.state::<State>(),
+                p.account.clone(),
+                p.thread_id.clone(),
+            )
+            .await
+            .map_err(|e| tool_err(e.0))?
+        } else {
+            None
+        };
+        let messages: Vec<MessageOut> = messages
+            .iter()
+            .map(|m| MessageOut {
+                id: m.id.clone(),
+                from: m.sender.clone(),
+                to: m.recipients.clone(),
+                cc: m.cc.clone(),
+                date: rfc3339(m.date),
+                subject: m.subject.clone(),
+                message_id: m.message_id.clone(),
+                text: message_text(m),
+                attachments: m.attachments.iter().map(|a| a.filename.clone()).collect(),
+                draft: m.draft,
+                draft_id: draft
+                    .as_ref()
+                    .filter(|d| m.draft && d.1 == m.id)
+                    .map(|d| d.0.clone()),
+            })
+            .collect();
+        json(&serde_json::json!({
+            "account": p.account,
+            "thread_id": p.thread_id,
+            "messages": messages,
+        }))
+    }
+}
+
+impl<R: Runtime> Shift<R> {
+    /// Rows for the client, with each thread's label ids turned into that account's label names.
+    fn thread_rows(
+        &self,
+        rows: impl Iterator<Item = db::ThreadRow>,
+    ) -> Result<Vec<ThreadOut>, ErrorData> {
+        let s = self.app.state::<State>();
+        let mut names: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let mut out = Vec::new();
+        for t in rows {
+            if !names.contains_key(&t.account) {
+                let labels =
+                    db::labels(&s.account(&t.account).map_err(tool_err)?.db()).map_err(tool_err)?;
+                names.insert(
+                    t.account.clone(),
+                    labels.into_iter().map(|l| (l.id, l.name)).collect(),
+                );
+            }
+            let known = &names[&t.account];
+            out.push(ThreadOut {
+                labels: t
+                    .labels
+                    .split_whitespace()
+                    .map(|id| known.get(id).map_or(id, String::as_str).to_owned())
+                    .collect(),
+                account: t.account,
+                id: t.id,
+                subject: t.subject,
+                sender: t.sender,
+                snippet: t.snippet,
+                date: rfc3339(t.date),
+                count: t.count,
+                unread: t.unread,
+                starred: t.starred,
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -376,7 +661,7 @@ pub(crate) fn test_app() -> tauri::App<tauri::test::MockRuntime> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demo;
+    use crate::{db, demo};
 
     const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
 
@@ -488,5 +773,109 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    fn shift() -> (
+        tauri::App<tauri::test::MockRuntime>,
+        Shift<tauri::test::MockRuntime>,
+    ) {
+        let app = test_app();
+        let shift = Shift {
+            app: app.handle().clone(),
+        };
+        (app, shift)
+    }
+
+    fn rows(r: Result<CallToolResult, ErrorData>) -> Vec<serde_json::Value> {
+        let reply = serde_json::to_value(r.unwrap()).unwrap();
+        serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn lists_inbox_newest_first_with_a_default_cap() {
+        let (_app, shift) = shift();
+        let all = rows(shift.list_threads(Parameters(ListThreads::default())).await);
+        assert_eq!(all.len(), 21);
+        assert!(all.len() <= 25);
+        let dates: Vec<&str> = all.iter().map(|t| t["date"].as_str().unwrap()).collect();
+        assert!(dates.windows(2).all(|w| w[0] >= w[1]));
+        let capped = rows(
+            shift
+                .list_threads(Parameters(ListThreads {
+                    limit: Some(500),
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(capped.len() <= 100);
+    }
+
+    #[tokio::test]
+    async fn search_finds_local_mail() {
+        let (_app, shift) = shift();
+        let found = rows(
+            shift
+                .search(Parameters(Search {
+                    query: "wireframes".into(),
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["account"], demo::EMAIL);
+    }
+
+    #[tokio::test]
+    async fn reads_a_thread_as_text() {
+        let (_app, shift) = shift();
+        let thread = read(&shift, "t06").await;
+        let text = thread["messages"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Weekly Render"));
+        assert!(!text.contains('<'));
+    }
+
+    async fn read(shift: &Shift<tauri::test::MockRuntime>, id: &str) -> serde_json::Value {
+        let reply = shift
+            .read_thread(Parameters(ReadThread {
+                account: demo::EMAIL.into(),
+                thread_id: id.into(),
+            }))
+            .await
+            .unwrap();
+        let reply = serde_json::to_value(reply).unwrap();
+        serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn long_text_is_truncated() {
+        let app = test_app();
+        let account = app.state::<State>().account(demo::EMAIL).unwrap();
+        let mut m = db::messages(&account.db(), "t06").unwrap().remove(0);
+        m.text = Some("a".repeat(30_000));
+        let out = message_text(&m);
+        assert_eq!(out.chars().count(), 20_000 + "\n[truncated]".len());
+        assert!(out.ends_with("\n[truncated]"));
+    }
+
+    #[tokio::test]
+    async fn drafts_carry_their_id() {
+        let (_app, shift) = shift();
+        let thread = read(&shift, "t17").await;
+        let m = &thread["messages"][0];
+        assert_eq!(m["draft"], true);
+        assert_eq!(m["draft_id"], "t17");
+    }
+
+    #[tokio::test]
+    async fn unknown_account_is_a_clear_error() {
+        let (_app, shift) = shift();
+        let err = shift
+            .read_thread(Parameters(ReadThread {
+                account: "nobody@x.test".into(),
+                thread_id: "t06".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("nobody@x.test"));
     }
 }

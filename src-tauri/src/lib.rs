@@ -324,8 +324,8 @@ async fn restore_threads(app: &AppHandle, a: &Account, g: Option<&Gmail<'_>>, id
 }
 
 /// Fetches every thread, then reports the first failure so the caller doesn't advance the history cursor past it.
-async fn fetch_threads(
-    app: &AppHandle,
+async fn fetch_threads<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     a: &Account,
     g: &Gmail<'_>,
     ids: Vec<String>,
@@ -373,8 +373,8 @@ fn tick_budget(interval_secs: u64) -> i64 {
 }
 
 /// Fetches threads 4 at a time; returns the ones that failed, with why.
-async fn fetch(
-    app: &AppHandle,
+async fn fetch<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     a: &Account,
     g: &Gmail<'_>,
     jobs: Vec<(String, bool)>,
@@ -2373,9 +2373,9 @@ async fn replay_pending(app: &AppHandle, a: &Account, g: &Gmail<'_>) -> anyhow::
 
 /// Gmail search across the accounts in scope; results are cached locally and returned newest first.
 #[tauri::command]
-async fn search(
+async fn search<Rt: tauri::Runtime>(
     s: tauri::State<'_, State>,
-    app: AppHandle,
+    app: AppHandle<Rt>,
     query: String,
     accounts: Option<Vec<String>>,
 ) -> R<Vec<db::ThreadRow>> {

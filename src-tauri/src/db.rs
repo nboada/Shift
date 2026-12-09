@@ -754,17 +754,17 @@ pub struct ThreadRow {
     /// Which account the thread belongs to; filled in by the caller, since each account has its own database.
     pub account: String,
     pub id: String,
-    subject: String,
-    sender: String,
-    snippet: String,
+    pub(crate) subject: String,
+    pub(crate) sender: String,
+    pub(crate) snippet: String,
     pub date: i64,
-    count: i64,
-    unread: bool,
-    starred: bool,
+    pub(crate) count: i64,
+    pub(crate) unread: bool,
+    pub(crate) starred: bool,
     /// False for Gmail's Promotions/Social/Updates/Forums tabs.
     primary: bool,
     /// Space-separated Gmail label ids.
-    labels: String,
+    pub(crate) labels: String,
     /// The one-time code in the newest message, while it's fresh.
     pub code: Option<String>,
 }
@@ -1021,19 +1021,19 @@ pub fn missing_bodies(conn: &Connection, label: &str, limit: usize) -> Result<Ve
 #[derive(Serialize)]
 pub struct MessageRow {
     pub id: String,
-    sender: String,
-    recipients: String,
-    cc: String,
-    date: i64,
-    subject: String,
-    message_id: String,
+    pub(crate) sender: String,
+    pub(crate) recipients: String,
+    pub(crate) cc: String,
+    pub(crate) date: i64,
+    pub(crate) subject: String,
+    pub(crate) message_id: String,
     refs: String,
     pub html: Option<String>,
-    text: Option<String>,
+    pub(crate) text: Option<String>,
     /// Where replies go, when the sender set it (mailing lists, help desks); empty otherwise.
     reply_to: String,
     /// An unsent draft of the user's, which the reader marks and offers to edit or delete.
-    draft: bool,
+    pub(crate) draft: bool,
     pub attachments: Vec<AttachmentRow>,
     /// The calendar event, when the email is an invite or an answer to one.
     pub invite: Option<crate::invite::Invite>,
