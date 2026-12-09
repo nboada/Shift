@@ -1061,6 +1061,7 @@ impl<R: Runtime> Shift<R> {
         let s = self.app.state::<State>();
         let a = s.account(account)?;
         let no_draft = || format!("No draft {draft_id} in {}", a.email);
+        let gmail = !s.demo && a.imap.is_none();
         let thread = if s.demo {
             draft_id.to_owned()
         } else if a.imap.is_some() {
@@ -1088,15 +1089,26 @@ impl<R: Runtime> Shift<R> {
                 .map_err(|e| anyhow::anyhow!(e.0))?
                 .filter(|(id, ..)| id == draft_id)
                 .with_context(no_draft)?;
-        let messages = crate::thread(self.app.state::<State>(), account.into(), thread.clone())
+        let mut messages = crate::thread(self.app.state::<State>(), account.into(), thread.clone())
             .await
             .map_err(|e| anyhow::anyhow!(e.0))?;
-        // Gmail gives a draft a new message id on every save, so the id only picks between several drafts.
-        let drafts = messages.iter().filter(|m| m.draft).count();
-        let at = messages
-            .iter()
-            .position(|m| m.draft && (drafts == 1 || m.id == message))
-            .with_context(no_draft)?;
+        // Gmail gives a draft a new message id on every save, so a cached copy under another id is an older version.
+        let find =
+            |messages: &[db::MessageRow]| messages.iter().position(|m| m.draft && m.id == message);
+        let mut at = find(&messages);
+        if at.is_none() && gmail {
+            let token = a.access_token(&s.http).await?;
+            let fresh = crate::gmail::Gmail {
+                http: &s.http,
+                token: &token,
+            }
+            .thread(&thread, true)
+            .await?;
+            db::upsert_thread(&mut a.db(), &fresh, true)?;
+            messages = db::messages(&a.db(), &thread)?;
+            at = find(&messages);
+        }
+        let at = at.context("The draft changed since Shift last synced. Try again in a moment")?;
         let m = &messages[at];
         if !m.attachments.is_empty() {
             anyhow::bail!("This draft has attachments; send it from Shift");
@@ -1190,7 +1202,7 @@ impl<R: Runtime> Shift<R> {
                 "cc": draft.cc,
                 "bcc": draft.bcc,
                 "subject": draft.subject,
-                "body": paragraphs,
+                "body": draft.html.clone().unwrap_or(paragraphs),
             },
             "opts": {
                 "title": if context.is_some() { "Reply" } else { "New Email" },
@@ -1295,6 +1307,14 @@ impl<R: Runtime> ServerHandler for Shift<R> {}
 /// A mock app on the demo accounts, for driving the server and its tools in tests.
 #[cfg(test)]
 pub(crate) fn test_app() -> tauri::App<tauri::test::MockRuntime> {
+    app_with(crate::demo_accounts().unwrap(), true)
+}
+
+#[cfg(test)]
+fn app_with(
+    accounts: Vec<Arc<crate::Account>>,
+    demo: bool,
+) -> tauri::App<tauri::test::MockRuntime> {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -1307,10 +1327,10 @@ pub(crate) fn test_app() -> tauri::App<tauri::test::MockRuntime> {
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
         .unwrap();
     app.manage(State {
-        accounts: Mutex::new(crate::demo_accounts().unwrap()),
+        accounts: Mutex::new(accounts),
         http: reqwest::Client::new(),
         ai_http: reqwest::Client::new(),
-        demo: true,
+        demo,
         dir,
         broken: Vec::new(),
         opened: Mutex::default(),
@@ -1977,6 +1997,77 @@ mod tests {
         assert_eq!(
             err.message,
             "This draft has attachments; send it from Shift"
+        );
+    }
+
+    /// A Gmail account whose cache holds draft message `cached` in t1, while Gmail's draft d1 is `fresh` and a refetch
+    /// of t1 returns `refetched`.
+    fn stale_draft(
+        refetched: &'static str,
+    ) -> anyhow::Result<(crate::Draft, Option<ReplyContext>)> {
+        let a = crate::Account::new(
+            "me@example.com".into(),
+            db::open(std::path::Path::new(":memory:")).unwrap(),
+        );
+        *a.token.try_lock().unwrap() = Some(crate::auth::Token {
+            access: "t".into(),
+            expires: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+        });
+        let message = |id: &str, subject: &str| {
+            serde_json::json!({ "id": id, "threadId": "t1", "labelIds": ["DRAFT"], "internalDate": "1",
+                "payload": { "mimeType": "text/plain", "headers": [
+                    { "name": "Subject", "value": subject }, { "name": "To", "value": "bob@x.test" }],
+                    "body": { "data": "SGk" } } })
+        };
+        let cached: crate::gmail::Thread = serde_json::from_value(
+            serde_json::json!({ "id": "t1", "messages": [message("m-old", "Old")] }),
+        )
+        .unwrap();
+        db::upsert_thread(&mut a.db(), &cached, true).unwrap();
+        let app = app_with(vec![a], false);
+        let shift = Shift {
+            app: app.handle().clone(),
+        };
+        tauri::async_runtime::block_on(async {
+            let refetched =
+                serde_json::json!({ "id": "t1", "messages": [message(refetched, "New")] })
+                    .to_string();
+            let _fake = crate::fake_gmail::start(move |req, _| {
+                let p = req.path.as_str();
+                let body = if p.contains("/drafts/d1?format=minimal") {
+                    r#"{"id":"d1","message":{"id":"m-new","threadId":"t1"}}"#.to_owned()
+                } else if p.contains("/drafts/d1?") {
+                    r#"{"id":"d1","message":{"id":"m-new","internalDate":"1","payload":{"headers":[]}}}"#.to_owned()
+                } else if p.contains("/drafts?") {
+                    r#"{"drafts":[{"id":"d1","message":{"id":"m-new","threadId":"t1"}}]}"#
+                        .to_owned()
+                } else if p.contains("/threads/t1?") {
+                    refetched.clone()
+                } else {
+                    return (404, "{}".into());
+                };
+                (200, body)
+            });
+            shift
+                .edited("me@example.com", "d1", &Compose::default())
+                .await
+        })
+    }
+
+    #[test]
+    fn a_stale_cached_draft_is_fetched_again() {
+        let (draft, _) = stale_draft("m-new").unwrap();
+        assert_eq!(draft.subject, "New");
+    }
+
+    #[test]
+    fn a_draft_gmail_still_disagrees_on_is_refused() {
+        let Err(err) = stale_draft("m-old") else {
+            panic!("a stale draft was used");
+        };
+        assert_eq!(
+            err.to_string(),
+            "The draft changed since Shift last synced. Try again in a moment"
         );
     }
 
