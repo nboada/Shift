@@ -473,23 +473,28 @@ impl<R: Runtime> Shift<R> {
         Parameters(p): Parameters<ListThreads>,
     ) -> Result<CallToolResult, ErrorData> {
         let label = p.label.as_deref().unwrap_or("INBOX");
-        // A system label's id is all capitals; anything else is a label name, resolved per account.
-        let label = if label.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
-            label.to_owned()
-        } else {
-            format!("name:{label}")
-        };
         let limit = p.limit.unwrap_or(DEFAULT_ROWS).min(MAX_ROWS);
         let unread_only = p.unread_only == Some(true);
         // Filtering unread happens after the fetch, so it has to look past the first `limit` rows.
         let fetch = if unread_only { 1000 } else { limit };
-        let rows = crate::threads(
-            self.app.state::<State>(),
-            Some(label),
-            Some(fetch),
-            p.accounts,
-        )
-        .map_err(|e| tool_err(e.0))?;
+        let s = self.app.state::<State>();
+        let known = std::cell::Cell::new(false);
+        let rows = crate::merged_threads(&s, p.accounts.as_deref(), fetch, |c| {
+            let labels = db::labels(c)?;
+            let found = labels
+                .iter()
+                .find(|l| l.id == label)
+                .or_else(|| labels.iter().find(|l| l.name.eq_ignore_ascii_case(label)));
+            let Some(found) = found else {
+                return Ok(Vec::new());
+            };
+            known.set(true);
+            db::threads_up_to(c, Some(&found.id), fetch)
+        })
+        .map_err(tool_err)?;
+        if !known.get() {
+            return Err(tool_err(format!("No label \"{label}\" in these accounts")));
+        }
         let rows = rows.into_iter().filter(|t| !unread_only || t.unread);
         json(&self.thread_rows(rows.take(limit as usize))?)
     }
@@ -877,5 +882,62 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message.contains("nobody@x.test"));
+    }
+
+    async fn inbox_with(
+        shift: &Shift<tauri::test::MockRuntime>,
+        label: &str,
+    ) -> Vec<serde_json::Value> {
+        rows(
+            shift
+                .list_threads(Parameters(ListThreads {
+                    label: Some(label.into()),
+                    ..Default::default()
+                }))
+                .await,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_user_label_works_by_id_and_by_name() {
+        let (_app, shift) = shift();
+        let by_id = inbox_with(&shift, "Label_clients").await;
+        assert!(!by_id.is_empty());
+        assert_eq!(inbox_with(&shift, "clients").await.len(), by_id.len());
+    }
+
+    #[tokio::test]
+    async fn an_all_caps_label_name_is_found() {
+        let (app, shift) = shift();
+        let account = app.state::<State>().account(demo::EMAIL).unwrap();
+        {
+            let c = account.db();
+            c.execute(
+                "INSERT INTO labels (id, name, kind) VALUES ('Label_vip', 'VIP', 'user')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO thread_labels (thread_id, label_id) VALUES ('t06', 'Label_vip')",
+                [],
+            )
+            .unwrap();
+        }
+        let found = inbox_with(&shift, "VIP").await;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["id"], "t06");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_label_is_an_error() {
+        let (_app, shift) = shift();
+        let err = shift
+            .list_threads(Parameters(ListThreads {
+                label: Some("Nonesuch".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Nonesuch"));
     }
 }
