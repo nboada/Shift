@@ -62,14 +62,18 @@ impl Server {
         }
         let token = if demo {
             new_token()?
-        } else if let Ok(saved) =
-            crate::cloud::get_secret(crate::auth::KEYCHAIN_SERVICE, KEYCHAIN_USER)
-        {
-            saved
         } else {
-            let token = new_token()?;
-            crate::cloud::set_secret(crate::auth::KEYCHAIN_SERVICE, KEYCHAIN_USER, &token)?;
-            token
+            match crate::cloud::get_secret(crate::auth::KEYCHAIN_SERVICE, KEYCHAIN_USER) {
+                Ok(saved) => saved,
+                // Only a missing item gets a new token: replacing one that's merely unreadable (a locked Keychain)
+                // would break the client config that holds it.
+                Err(e) if matches!(e.downcast_ref(), Some(keyring_core::Error::NoEntry)) => {
+                    let token = new_token()?;
+                    crate::cloud::set_secret(crate::auth::KEYCHAIN_SERVICE, KEYCHAIN_USER, &token)?;
+                    token
+                }
+                Err(e) => return Err(e.context("Couldn't read the MCP token from the Keychain")),
+            }
         };
         self.set_token(token.clone());
         Ok(token)
@@ -94,27 +98,44 @@ fn enabled(s: &State) -> bool {
 pub(crate) fn apply<R: Runtime>(app: &AppHandle<R>) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let s = app.state::<State>();
-        if enabled(&s) {
-            if let Err(e) = start_on(&app, port(s.demo)).await {
-                eprintln!("MCP server: {e:#}");
-            }
-        } else {
-            stop(&app).await;
+        let port = port(app.state::<State>().demo);
+        if let Err(e) = reconcile(&app, port).await {
+            eprintln!("MCP server: {e:#}");
         }
     });
 }
 
-/// Binds `127.0.0.1:port` (0 picks a free one) and serves in the background; returns the bound port. Already running
-/// is a no-op.
-pub(crate) async fn start_on<R: Runtime>(app: &AppHandle<R>, port: u16) -> anyhow::Result<u16> {
-    let s = app.state::<State>();
+/// The setting is read under the lock, so of several quick saves the last one decides.
+async fn reconcile<R: Runtime>(app: &AppHandle<R>, port: u16) -> anyhow::Result<()> {
     let server = app.state::<Server>();
     let mut running = server.running.lock().await;
+    if enabled(&app.state::<State>()) {
+        start_locked(app, &server, &mut running, port)?;
+    } else {
+        stop_locked(&server, &mut running).await;
+    }
+    Ok(())
+}
+
+/// Binds `127.0.0.1:port` (0 picks a free one) and serves in the background; returns the bound port. Already running
+/// is a no-op.
+#[cfg(test)]
+pub(crate) async fn start_on<R: Runtime>(app: &AppHandle<R>, port: u16) -> anyhow::Result<u16> {
+    let server = app.state::<Server>();
+    let mut running = server.running.lock().await;
+    start_locked(app, &server, &mut running, port)
+}
+
+fn start_locked<R: Runtime>(
+    app: &AppHandle<R>,
+    server: &Server,
+    running: &mut Option<Running>,
+    port: u16,
+) -> anyhow::Result<u16> {
     if let Some(run) = running.as_ref() {
         return Ok(run.port);
     }
-    let started = serve(app, &server, s.demo, port);
+    let started = serve(app, server, app.state::<State>().demo, port);
     server.set_error(started.as_ref().err().map(ToString::to_string));
     let run = started?;
     let bound = run.port;
@@ -211,9 +232,15 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Stops the server and waits for the port to close. A no-op when it isn't running.
+#[cfg(test)]
 pub(crate) async fn stop<R: Runtime>(app: &AppHandle<R>) {
     let server = app.state::<Server>();
     let mut running = server.running.lock().await;
+    stop_locked(&server, &mut running).await;
+}
+
+async fn stop_locked(server: &Server, running: &mut Option<Running>) {
+    server.set_error(None);
     if let Some(run) = running.take() {
         let _ = run.stop.send(());
         let _ = run.task.await;
@@ -238,7 +265,7 @@ pub(crate) struct McpStatus {
     error: Option<String>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn mcp_status(
     s: tauri::State<State>,
     server: tauri::State<Server>,
@@ -433,6 +460,23 @@ mod tests {
         let new = regenerate_token(app.handle()).unwrap();
         assert_eq!(post(port, Some(&old), &[], INITIALIZE).await.status(), 401);
         assert_eq!(post(port, Some(&new), &[], INITIALIZE).await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn turning_it_off_after_on_closes_the_port() {
+        let app = test_app();
+        let dir = app.state::<State>().dir.clone();
+        settings::save(&dir, &serde_json::json!({ "mcp": { "enabled": true } })).unwrap();
+        reconcile(app.handle(), 0).await.unwrap();
+        let port = start_on(app.handle(), 0).await.unwrap();
+        settings::save(&dir, &serde_json::json!({ "mcp": { "enabled": false } })).unwrap();
+        reconcile(app.handle(), 0).await.unwrap();
+        assert!(app.state::<Server>().running.lock().await.is_none());
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
