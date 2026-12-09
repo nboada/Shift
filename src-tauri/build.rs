@@ -71,6 +71,8 @@ fn main() {
             "set_ai_key",
             "has_ai_key",
             "delete_ai_key",
+            "mcp_status",
+            "mcp_regenerate_token",
         ]),
     ))
     .expect("failed to run tauri-build");

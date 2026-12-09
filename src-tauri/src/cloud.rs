@@ -12,7 +12,7 @@ use std::sync::{Mutex, PoisonError};
 use tauri::{AppHandle, Emitter, Manager};
 
 /// Paths that never leave this Mac, and are kept when a remote section replaces the local one.
-const DEVICE_ONLY: &[&str] = &["general.icloudSync", "accessibility", "onboarding"];
+const DEVICE_ONLY: &[&str] = &["general.icloudSync", "accessibility", "onboarding", "mcp"];
 const SETTINGS_PREFIX: &str = "settings.";
 const ACCOUNTS_KEY: &str = "accounts";
 const MARKER_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -1045,6 +1045,7 @@ mod tests {
             "general": { "icloudSync": true, "syncSeconds": 60 },
             "accessibility": { "zoom": 1.5 },
             "onboarding": { "done": true },
+            "mcp": { "enabled": true },
         });
         let out = run(&settings, &CloudState::default(), &[], &[]);
         assert_eq!(out.uploads.keys().collect::<Vec<_>>(), ["settings.general"]);
@@ -1058,12 +1059,14 @@ mod tests {
             ),
             ("settings.accessibility", stamp(json!({ "zoom": 3 }), 50)),
             ("settings.onboarding", stamp(json!({ "done": false }), 50)),
+            ("settings.mcp", stamp(json!({ "enabled": false }), 50)),
         ];
         let out = run(&settings, &CloudState::default(), &remote, &[]);
         assert_eq!(out.settings["general"]["syncSeconds"], 15);
         assert_eq!(out.settings["general"]["icloudSync"], true);
         assert_eq!(out.settings["accessibility"]["zoom"], 1.5);
         assert_eq!(out.settings["onboarding"]["done"], true);
+        assert_eq!(out.settings["mcp"]["enabled"], true);
         assert!(!out.state.sections.contains_key("settings.accessibility"));
     }
 

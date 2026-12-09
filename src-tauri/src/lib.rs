@@ -8,6 +8,7 @@ mod fake_gmail;
 mod gmail;
 mod imap;
 mod invite;
+mod mcp;
 mod otp;
 mod settings;
 mod updates;
@@ -165,6 +166,8 @@ impl Serialize for Error {
 type R<T> = Result<T, Error>;
 
 const CHANGED: &str = "mail-changed";
+/// Asks for a sync from code generic over the runtime, which can't call `sync` itself.
+const SYNC_REQUESTED: &str = "sync-requested";
 
 /// The prefix keeps new cache names separate from the legacy address-based names.
 fn db_path(dir: &Path, email: &str) -> PathBuf {
@@ -323,8 +326,8 @@ async fn restore_threads(app: &AppHandle, a: &Account, g: Option<&Gmail<'_>>, id
 }
 
 /// Fetches every thread, then reports the first failure so the caller doesn't advance the history cursor past it.
-async fn fetch_threads(
-    app: &AppHandle,
+async fn fetch_threads<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     a: &Account,
     g: &Gmail<'_>,
     ids: Vec<String>,
@@ -372,8 +375,8 @@ fn tick_budget(interval_secs: u64) -> i64 {
 }
 
 /// Fetches threads 4 at a time; returns the ones that failed, with why.
-async fn fetch(
-    app: &AppHandle,
+async fn fetch<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     a: &Account,
     g: &Gmail<'_>,
     jobs: Vec<(String, bool)>,
@@ -2124,8 +2127,8 @@ async fn push_change(
     clippy::too_many_arguments,
     reason = "the same label operation also needs its durable sequence number"
 )]
-async fn push_queued(
-    app: &AppHandle,
+async fn push_queued<Rt: tauri::Runtime>(
+    app: &AppHandle<Rt>,
     s: &State,
     a: &Account,
     id: &str,
@@ -2162,8 +2165,8 @@ async fn imap_session(a: &Account, cfg: &imap::Config) -> anyhow::Result<imap::S
 
 /// `push_change` for an IMAP account: queued changes (`seq`, thread) made on one connection. One the server can't
 /// be reached for stays queued for the sync; one it refuses is dropped and its conversation shown as the server has it.
-async fn push_imap(
-    app: &AppHandle,
+async fn push_imap<Rt: tauri::Runtime>(
+    app: &AppHandle<Rt>,
     a: &Account,
     cfg: &imap::Config,
     jobs: &[(i64, String)],
@@ -2261,8 +2264,8 @@ async fn send_queued(
 // (an archived conversation comes back with that unseen reply), and one failed batch counts the whole account as
 // failed; switch to threads.modify per thread if that shows up.
 #[tauri::command]
-async fn modify_many(
-    app: AppHandle,
+async fn modify_many<Rt: tauri::Runtime>(
+    app: AppHandle<Rt>,
     s: tauri::State<'_, State>,
     account: String,
     ids: Vec<String>,
@@ -2342,7 +2345,7 @@ async fn apply_remote(
 }
 
 /// Replaces the cached thread with Gmail's copy, undoing a local change Gmail didn't take.
-async fn refetch(app: &AppHandle, a: &Account, g: &Gmail<'_>, id: &str) {
+async fn refetch<Rt: tauri::Runtime>(app: &AppHandle<Rt>, a: &Account, g: &Gmail<'_>, id: &str) {
     let full = db::is_full(&a.db(), id);
     if let Ok(t) = g.thread(id, full).await {
         let _ = db::upsert_thread(&mut a.db(), &t, full);
@@ -2372,9 +2375,9 @@ async fn replay_pending(app: &AppHandle, a: &Account, g: &Gmail<'_>) -> anyhow::
 
 /// Gmail search across the accounts in scope; results are cached locally and returned newest first.
 #[tauri::command]
-async fn search(
+async fn search<Rt: tauri::Runtime>(
     s: tauri::State<'_, State>,
-    app: AppHandle,
+    app: AppHandle<Rt>,
     query: String,
     accounts: Option<Vec<String>>,
 ) -> R<Vec<db::ThreadRow>> {
@@ -2464,7 +2467,7 @@ fn bare_ids(s: &str) -> Vec<String> {
         .collect()
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 struct Draft {
     to: String,
     #[serde(default)]
@@ -2487,7 +2490,7 @@ struct Draft {
     calendar: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct OutgoingFile {
     name: String,
     mime: String,
@@ -2556,7 +2559,13 @@ fn build_message(from: String, draft: &Draft) -> anyhow::Result<Vec<u8>> {
         .filter(|v| !v.is_empty())
     {
         let mut refs = bare_ids(draft.references.as_deref().unwrap_or_default());
-        refs.extend(parent.iter().cloned());
+        refs.extend(
+            parent
+                .iter()
+                .filter(|p| !refs.contains(p))
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
         msg = msg
             .in_reply_to(MessageId::new_list(parent.into_iter()))
             .references(MessageId::new_list(refs.into_iter()));
@@ -2599,7 +2608,7 @@ async fn send(
 
 /// Fetches a reply's conversation again once it's sent, so the open view swaps the draft for the sent email at once
 /// rather than at the next sync. New conversations and IMAP accounts come in with the sync that follows a send.
-async fn refresh_after_send(app: &AppHandle, a: &Account, draft: &Draft) {
+async fn refresh_after_send<Rt: tauri::Runtime>(app: &AppHandle<Rt>, a: &Account, draft: &Draft) {
     let s = app.state::<State>();
     if s.demo || a.imap.is_some() {
         return;
@@ -2734,8 +2743,8 @@ fn has_recipients(d: &Draft) -> bool {
 /// Send later: Gmail's API has no scheduled send, so the email waits here (and in Gmail Drafts) and the sync loop
 /// sends it once due. `draft` is a `Draft`; `ui` is opaque data the composer uses to reopen it.
 #[tauri::command(async)]
-fn schedule_send(
-    app: AppHandle,
+fn schedule_send<Rt: tauri::Runtime>(
+    app: AppHandle<Rt>,
     s: tauri::State<State>,
     account: String,
     draft: serde_json::Value,
@@ -2796,7 +2805,7 @@ async fn find_draft(
 
 /// Runs `account`'s due sends at `at` (ms), so a short wait (undo send) doesn't depend on the sync interval.
 /// The sync loop still sends anything this misses, for example after a restart.
-fn send_when_due(app: &AppHandle, account: String, at: i64) {
+fn send_when_due<Rt: tauri::Runtime>(app: &AppHandle<Rt>, account: String, at: i64) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let wait = at - now_ms();
@@ -2810,7 +2819,7 @@ fn send_when_due(app: &AppHandle, account: String, at: i64) {
             let _ = app.emit("sync-error", format!("{}: {e:#}", a.email));
         }
         // The sent email (a new conversation, or one in an IMAP account) shows without waiting for the next tick.
-        sync(&app).await;
+        let _ = app.emit(SYNC_REQUESTED, ());
     });
 }
 
@@ -2856,7 +2865,7 @@ fn reschedule(
 
 /// Sends what's due. A draft deleted or sent elsewhere (404) is dropped; other failures retry on the next tick.
 // shortcut: only sends while Shift is running; a server-side sender would be needed to send with the Mac off.
-async fn send_due(app: &AppHandle, a: &Arc<Account>) -> anyhow::Result<()> {
+async fn send_due<Rt: tauri::Runtime>(app: &AppHandle<Rt>, a: &Arc<Account>) -> anyhow::Result<()> {
     // Another sync is already sending; it reads the due rows again before letting go, so nothing is skipped.
     let Ok(_sending) = a.sending.try_lock() else {
         return Ok(());
@@ -2951,8 +2960,8 @@ async fn save_draft(
 }
 
 #[tauri::command]
-async fn delete_draft(
-    app: AppHandle,
+async fn delete_draft<Rt: tauri::Runtime>(
+    app: AppHandle<Rt>,
     s: tauri::State<'_, State>,
     account: String,
     draft_id: String,
@@ -3303,6 +3312,7 @@ fn get_settings(s: tauri::State<State>) -> serde_json::Value {
 #[tauri::command(async)]
 fn set_settings(app: AppHandle, s: tauri::State<State>, value: serde_json::Value) -> R<()> {
     settings::save(&s.dir, &value)?;
+    mcp::apply(&app);
     if cloud::wants_sync(s.demo, &value) {
         tauri::async_runtime::spawn(async move { cloud::sync(&app).await });
     }
@@ -3324,6 +3334,18 @@ fn has_ai_key(s: tauri::State<State>, provider: String) -> bool {
 fn delete_ai_key(s: tauri::State<State>, provider: String) -> R<()> {
     demo_has_no_ai(&s)?;
     Ok(settings::delete_ai_key(&provider)?)
+}
+
+/// The two in-memory demo accounts, fresh every launch.
+fn demo_accounts() -> anyhow::Result<Vec<Arc<Account>>> {
+    let mut you = db::open(Path::new(":memory:"))?;
+    demo::seed(&mut you)?;
+    let mut work = db::open(Path::new(":memory:"))?;
+    demo::seed_work(&mut work)?;
+    Ok(vec![
+        Account::new(demo::EMAIL.into(), you),
+        Account::new(demo::WORK_EMAIL.into(), work),
+    ])
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -3400,16 +3422,7 @@ pub fn run() {
                 let _ = item.enable();
             }
             let (accounts, broken) = if demo {
-                // Two in-memory demo accounts, fresh every launch.
-                let mut you = db::open(Path::new(":memory:"))?;
-                demo::seed(&mut you)?;
-                let mut work = db::open(Path::new(":memory:"))?;
-                demo::seed_work(&mut work)?;
-                let accounts = vec![
-                    Account::new(demo::EMAIL.into(), you),
-                    Account::new(demo::WORK_EMAIL.into(), work),
-                ];
-                (accounts, Vec::new())
+                (demo_accounts()?, Vec::new())
             } else {
                 std::fs::create_dir_all(dir.join("accounts"))?;
                 if let Err(e) = migrate_single_account(&dir) {
@@ -3431,12 +3444,17 @@ pub fn run() {
                     .build()?,
                 ai_http: ai::client()?,
             });
+            app.manage(mcp::Server::default());
             let s = app.state::<State>();
             cloud::init(demo, cloud::wants_sync(demo, &settings::load(&s.dir)));
+            // After `cloud::init`, so the token is read from the Keychain iCloud sync uses.
+            mcp::apply(app.handle());
             let onboarded = settings::load(&s.dir)["onboarding"]["done"].as_bool() == Some(true);
             if onboarded && !s.all().is_empty() {
                 ask_to_notify(app.handle());
             }
+            let handle = app.handle().clone();
+            app.listen_any(SYNC_REQUESTED, move |_| spawn_sync(&handle));
             let handle = app.handle().clone();
             // shortcut: polls history on an interval; Gmail push (users.watch) needs a Pub/Sub backend.
             tauri::async_runtime::spawn(async move {
@@ -3563,7 +3581,9 @@ pub fn run() {
             cloud::set_cloud_sync,
             set_ai_key,
             has_ai_key,
-            delete_ai_key
+            delete_ai_key,
+            mcp::mcp_status,
+            mcp::mcp_regenerate_token
         ])
         // The Mac convention for a mail app: closing the window hides it, and Shift keeps syncing and notifying
         // from the Dock. ⌘Q quits; a click on the Dock icon brings the window back.
@@ -4074,5 +4094,17 @@ mod tests {
             raw.contains("To: \"Doe\" <d@x.com>") || raw.contains("To: Doe <d@x.com>"),
             "{raw}"
         );
+    }
+
+    #[test]
+    fn references_that_already_end_with_the_parent_keep_it_once() {
+        let draft = Draft {
+            to: "d@x.com".into(),
+            in_reply_to: Some("<p@x>".into()),
+            references: Some("<a@x> <p@x>".into()),
+            ..Draft::default()
+        };
+        let raw = String::from_utf8(build_message("me@x.com".into(), &draft).unwrap()).unwrap();
+        assert!(raw.contains("References: <a@x> <p@x>\r\n"), "{raw}");
     }
 }

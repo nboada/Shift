@@ -1084,6 +1084,12 @@ button.primary.small { padding: 5px 12px; font-size: 12.5px; }
 @media (prefers-reduced-motion: reduce) {
   #ai-label-status i.ai-working, .ai-shimmer, .ai-skeleton span { animation: none; }
 }
+.mcp-box { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+.mcp-box .group-note { margin: 0; }
+.mcp-error { color: var(--danger); }
+.settings .mcp-command { width: 100%; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; text-overflow: ellipsis; }
+.mcp-actions { display: flex; gap: 8px; }
+.mcp-actions button { display: inline-flex; align-items: center; gap: 5px; }
 .ai-rule { display: grid; grid-template-columns: minmax(90px, 160px) minmax(0, 1fr); align-items: center; gap: 12px; font-size: 13px; font-weight: 500; }
 .ai-rule span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings .ai-rule input[type="text"] { width: 100%; }
