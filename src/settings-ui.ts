@@ -1,5 +1,5 @@
 import { renderQuote } from "./email-view";
-import { iconClass } from "./icons";
+import { iconClass, iconHtml } from "./icons";
 import { DEVICE, IS_IOS } from "./platform";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -484,7 +484,17 @@ const render: Record<string, () => string> = {
           (settings.ai.autoLabel
             ? `<div id="ai-label-rules" class="ai-label-rules"><p class="group-note">Loading your labels…</p></div>`
             : ""),
-      )
+      ) +
+      (IS_IOS
+        ? ""
+        : group(
+            "Claude",
+            row(
+              "Let Claude use Shift",
+              toggle("mcp.enabled"),
+              "Claude can read, draft, send and organise mail in all your accounts while Shift is open. Emails it sends wait in Scheduled for your Undo send time (at least 10 seconds).",
+            ) + (settings.mcp.enabled ? `<div id="mcp-box" class="mcp-box"></div>` : ""),
+          ))
     );
   },
 
@@ -912,6 +922,7 @@ function show(section: string) {
   if (section === "ai") {
     refreshKeyStatus();
     void renderLabelRules();
+    if (settings.mcp.enabled) void renderMcp();
   }
   if (section === "inbox") void renderFollowUps();
   if (section === "general") {
@@ -1028,6 +1039,31 @@ function goToSetting(section: string, group: string, title: string, account?: st
   void row.offsetWidth; // so the highlight plays again
   row.classList.add("found");
   row.querySelector<HTMLElement>("input, select, textarea, button:not([data-tip])")?.focus({ preventScroll: true });
+}
+
+type McpStatus = { enabled: boolean; port: number; token: string; error: string | null };
+
+/** The connect command, or the server's error. The server starts a moment after the setting saves, so a status that
+ * doesn't show it running yet is asked for again. */
+async function renderMcp(tries = 3) {
+  const box = document.getElementById("mcp-box");
+  if (!box) return;
+  const st = await invoke<McpStatus>("mcp_status").catch(() => null);
+  if (!document.getElementById("mcp-box")) return;
+  if (!st) return;
+  if (!st.enabled && tries > 0) {
+    setTimeout(() => void renderMcp(tries - 1), 400);
+    return;
+  }
+  if (st.error) {
+    box.innerHTML = `<p class="group-note mcp-error">${esc(st.error)}</p>`;
+    return;
+  }
+  const cmd = `claude mcp add --transport http shift http://127.0.0.1:${st.port}/mcp --header "Authorization: Bearer ${st.token}"`;
+  box.innerHTML = `<p class="group-note">Paste this in a terminal to connect Claude Code.</p>
+    <input type="text" class="mcp-command" readonly value="${esc(cmd)}" aria-label="Connect command" spellcheck="false" />
+    <div class="mcp-actions"><button class="secondary" data-cmd="mcp-copy">${iconHtml("copy")} Copy</button>
+    <button class="secondary" data-cmd="mcp-token">${iconHtml("refresh")} New token</button></div>`;
 }
 
 /** One description per label: the AI only uses labels that have one, and the description is what it goes by. */
@@ -1318,6 +1354,7 @@ export function initSettings(c: Ctx) {
       path === "ai.provider" ||
       path === "ai.model" ||
       path === "ai.autoLabel" ||
+      path === "mcp.enabled" ||
       path === "composer.signatureMode" ||
       path === "appearance.showAvatars" ||
       path === "appearance.uniformEmailFont" ||
@@ -1488,6 +1525,15 @@ export function initSettings(c: Ctx) {
         }
         return;
       }
+      case "mcp-copy": {
+        const field = document.querySelector<HTMLInputElement>(".mcp-command");
+        if (field) await navigator.clipboard.writeText(field.value);
+        toast("Copied the command");
+        return;
+      }
+      case "mcp-token":
+        await invoke("mcp_regenerate_token");
+        return void renderMcp();
       case "reset-writing-rules":
         setSetting("ai.writingRules", DEFAULT_WRITING_RULES);
         return show(current);

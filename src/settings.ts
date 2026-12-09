@@ -79,6 +79,7 @@ export const DEFAULTS = {
   accounts: {} as Record<string, Partial<AccountSettings>>,
   /** Email addresses in the order the user put them (Settings → Accounts); accounts not listed follow, oldest first. */
   accountOrder: [] as string[],
+  mcp: { enabled: false },
   ai: {
     provider: "anthropic",
     model: "claude-sonnet-5-5",
