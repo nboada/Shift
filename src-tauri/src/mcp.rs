@@ -871,12 +871,13 @@ impl<R: Runtime> Shift<R> {
     }
 
     #[tool(
-        description = "Replaces a draft's content with these fields. Returns its `draft_id`, which may change: use the new one."
+        description = "Replaces a draft's content with these fields; pass `thread_id` again to keep a reply in its conversation. Returns its `draft_id`, which may change: use the new one. A draft that's scheduled to send can't be changed."
     )]
     async fn update_draft(
         &self,
         Parameters(p): Parameters<UpdateDraft>,
     ) -> Result<CallToolResult, ErrorData> {
+        self.not_scheduled(&p.account, Some(&p.draft_id))?;
         let (draft, _) = self.draft(&p.account, &p.email).await.map_err(tool_err)?;
         let id = self.save(&p.account, draft, Some(p.draft_id)).await?;
         json(&serde_json::json!({ "draft_id": id }))
@@ -899,7 +900,7 @@ impl<R: Runtime> Shift<R> {
     }
 
     #[tool(
-        description = "Sends an email (a reply with `thread_id`). It doesn't go out at once: it's saved to Drafts and scheduled at least ten seconds ahead (the user's Undo send delay), and until then the user can cancel it from Shift's Scheduled list."
+        description = "Sends an email (a reply with `thread_id`). It doesn't go out at once: it's saved to Drafts and scheduled at least ten seconds ahead (the user's Undo send delay), and until then the user can cancel it from Shift's Scheduled list. With `draft_id`, that draft is rewritten with these fields first, so pass `thread_id` again to keep a reply in its conversation."
     )]
     async fn send(
         &self,
@@ -924,8 +925,15 @@ impl<R: Runtime> Shift<R> {
             .parse::<jiff::Timestamp>()
             .map_err(|e| tool_err(format!("send_at isn't an RFC 3339 time: {e}")))?
             .as_millisecond();
-        if at <= crate::now_ms() {
-            return Err(tool_err("send_at must be in the future"));
+        let earliest = send_at(
+            &settings::load(&self.app.state::<State>().dir),
+            crate::now_ms(),
+        );
+        if at < earliest {
+            return Err(tool_err(format!(
+                "send_at is too soon: the earliest is {}",
+                rfc3339(earliest)
+            )));
         }
         self.schedule(&p.account, &p.email, p.draft_id, at).await
     }
@@ -988,6 +996,26 @@ impl<R: Runtime> Shift<R> {
         Ok((draft, context))
     }
 
+    /// The scheduled row sends its own copy of the email, so an edit or a second send of its draft would be lost or
+    /// race it.
+    fn not_scheduled(&self, account: &str, draft_id: Option<&str>) -> Result<(), ErrorData> {
+        let Some(id) = draft_id.filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        let a = self
+            .app
+            .state::<State>()
+            .account(account)
+            .map_err(tool_err)?;
+        let rows = db::scheduled(&a.db(), None).map_err(tool_err)?;
+        if rows.iter().any(|r| r.draft_id.as_deref() == Some(id)) {
+            return Err(tool_err(
+                "That email is already scheduled. Cancel it from Shift's Scheduled list first",
+            ));
+        }
+        Ok(())
+    }
+
     async fn save(
         &self,
         account: &str,
@@ -1007,6 +1035,7 @@ impl<R: Runtime> Shift<R> {
         draft_id: Option<String>,
         at: i64,
     ) -> Result<CallToolResult, ErrorData> {
+        self.not_scheduled(account, draft_id.as_deref())?;
         let (draft, context) = self.draft(account, c).await.map_err(tool_err)?;
         if !crate::has_recipients(&draft) {
             return Err(tool_err("Add at least one recipient"));
@@ -1031,6 +1060,11 @@ impl<R: Runtime> Shift<R> {
         });
         let json_draft = serde_json::to_value(&draft).map_err(tool_err)?;
         let draft_id = self.save(account, draft, draft_id).await?;
+        // The save can take a while; the Undo window still counts from when it's scheduled.
+        let at = at.max(send_at(
+            &settings::load(&self.app.state::<State>().dir),
+            crate::now_ms(),
+        ));
         let id = crate::schedule_send(
             self.app.clone(),
             self.app.state::<State>(),
@@ -1650,7 +1684,59 @@ mod tests {
             }))
             .await
             .unwrap_err();
-        assert!(err.message.contains("future"), "{}", err.message);
+        assert!(err.message.contains("earliest"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn schedule_send_refuses_a_time_inside_the_undo_window() {
+        let (_app, shift) = shift();
+        let soon = rfc3339(crate::now_ms() + 1_000);
+        let err = shift
+            .schedule_send(Parameters(ScheduleRequest {
+                account: demo::EMAIL.into(),
+                draft_id: None,
+                send_at: soon,
+                email: compose(Some("x@y.test")),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("earliest"), "{}", err.message);
+    }
+
+    const ALREADY: &str =
+        "That email is already scheduled. Cancel it from Shift's Scheduled list first";
+
+    #[tokio::test]
+    async fn a_scheduled_draft_cant_be_changed_or_sent_again() {
+        let (_app, shift) = shift();
+        let send = || {
+            shift.send(Parameters(SendRequest {
+                account: demo::EMAIL.into(),
+                draft_id: Some("demo-draft".into()),
+                email: compose(Some("x@y.test")),
+            }))
+        };
+        send().await.unwrap();
+        assert_eq!(send().await.unwrap_err().message, ALREADY);
+        let later = shift
+            .schedule_send(Parameters(ScheduleRequest {
+                account: demo::EMAIL.into(),
+                draft_id: Some("demo-draft".into()),
+                send_at: rfc3339(crate::now_ms() + 3_600_000),
+                email: compose(Some("x@y.test")),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(later.message, ALREADY);
+        let update = shift
+            .update_draft(Parameters(UpdateDraft {
+                account: demo::EMAIL.into(),
+                draft_id: "demo-draft".into(),
+                email: compose(Some("x@y.test")),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(update.message, ALREADY);
     }
 
     #[tokio::test]
