@@ -8,6 +8,7 @@ mod fake_gmail;
 mod gmail;
 mod imap;
 mod invite;
+mod mcp;
 mod otp;
 mod settings;
 mod updates;
@@ -3303,6 +3304,7 @@ fn get_settings(s: tauri::State<State>) -> serde_json::Value {
 #[tauri::command(async)]
 fn set_settings(app: AppHandle, s: tauri::State<State>, value: serde_json::Value) -> R<()> {
     settings::save(&s.dir, &value)?;
+    mcp::apply(&app);
     if cloud::wants_sync(s.demo, &value) {
         tauri::async_runtime::spawn(async move { cloud::sync(&app).await });
     }
@@ -3324,6 +3326,18 @@ fn has_ai_key(s: tauri::State<State>, provider: String) -> bool {
 fn delete_ai_key(s: tauri::State<State>, provider: String) -> R<()> {
     demo_has_no_ai(&s)?;
     Ok(settings::delete_ai_key(&provider)?)
+}
+
+/// The two in-memory demo accounts, fresh every launch.
+fn demo_accounts() -> anyhow::Result<Vec<Arc<Account>>> {
+    let mut you = db::open(Path::new(":memory:"))?;
+    demo::seed(&mut you)?;
+    let mut work = db::open(Path::new(":memory:"))?;
+    demo::seed_work(&mut work)?;
+    Ok(vec![
+        Account::new(demo::EMAIL.into(), you),
+        Account::new(demo::WORK_EMAIL.into(), work),
+    ])
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -3400,16 +3414,7 @@ pub fn run() {
                 let _ = item.enable();
             }
             let (accounts, broken) = if demo {
-                // Two in-memory demo accounts, fresh every launch.
-                let mut you = db::open(Path::new(":memory:"))?;
-                demo::seed(&mut you)?;
-                let mut work = db::open(Path::new(":memory:"))?;
-                demo::seed_work(&mut work)?;
-                let accounts = vec![
-                    Account::new(demo::EMAIL.into(), you),
-                    Account::new(demo::WORK_EMAIL.into(), work),
-                ];
-                (accounts, Vec::new())
+                (demo_accounts()?, Vec::new())
             } else {
                 std::fs::create_dir_all(dir.join("accounts"))?;
                 if let Err(e) = migrate_single_account(&dir) {
@@ -3431,6 +3436,8 @@ pub fn run() {
                     .build()?,
                 ai_http: ai::client()?,
             });
+            app.manage(mcp::Server::default());
+            mcp::apply(app.handle());
             let s = app.state::<State>();
             cloud::init(demo, cloud::wants_sync(demo, &settings::load(&s.dir)));
             let onboarded = settings::load(&s.dir)["onboarding"]["done"].as_bool() == Some(true);
@@ -3563,7 +3570,9 @@ pub fn run() {
             cloud::set_cloud_sync,
             set_ai_key,
             has_ai_key,
-            delete_ai_key
+            delete_ai_key,
+            mcp::mcp_status,
+            mcp::mcp_regenerate_token
         ])
         // The Mac convention for a mail app: closing the window hides it, and Shift keeps syncing and notifying
         // from the Dock. ⌘Q quits; a click on the Dock icon brings the window back.

@@ -71,6 +71,8 @@
     "allow-take-scheduled",
     "allow-modify-many",
     "allow-cloud-status",
-    "allow-set-cloud-sync"
+    "allow-set-cloud-sync",
+    "allow-mcp-status",
+    "allow-mcp-regenerate-token"
   ]
 }
