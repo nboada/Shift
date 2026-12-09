@@ -3445,9 +3445,10 @@ pub fn run() {
                 ai_http: ai::client()?,
             });
             app.manage(mcp::Server::default());
-            mcp::apply(app.handle());
             let s = app.state::<State>();
             cloud::init(demo, cloud::wants_sync(demo, &settings::load(&s.dir)));
+            // After `cloud::init`, so the token is read from the Keychain iCloud sync uses.
+            mcp::apply(app.handle());
             let onboarded = settings::load(&s.dir)["onboarding"]["done"].as_bool() == Some(true);
             if onboarded && !s.all().is_empty() {
                 ask_to_notify(app.handle());

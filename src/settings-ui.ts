@@ -1041,22 +1041,23 @@ function goToSetting(section: string, group: string, title: string, account?: st
   row.querySelector<HTMLElement>("input, select, textarea, button:not([data-tip])")?.focus({ preventScroll: true });
 }
 
-type McpStatus = { enabled: boolean; port: number; token: string; error: string | null };
+type McpStatus = { enabled: boolean; port: number; token: string; running: boolean; error: string | null };
 
-/** The connect command, or the server's error. The server starts a moment after the setting saves, so a status that
- * doesn't show it running yet is asked for again. */
-async function renderMcp(tries = 3) {
+/** The connect command, or the server's error. The server starts a moment after the setting saves, so until it's
+ * running the box says so and asks again. */
+async function renderMcp(tries = 25) {
   const box = document.getElementById("mcp-box");
   if (!box) return;
   const st = await invoke<McpStatus>("mcp_status").catch(() => null);
   if (!document.getElementById("mcp-box")) return;
   if (!st) return;
-  if (!st.enabled && tries > 0) {
-    setTimeout(() => void renderMcp(tries - 1), 400);
-    return;
-  }
   if (st.error) {
     box.innerHTML = `<p class="group-note mcp-error">${esc(st.error)}</p>`;
+    return;
+  }
+  if (!st.enabled || !st.running || !st.token) {
+    box.innerHTML = `<p class="group-note">${tries > 0 ? "Starting…" : "The server didn't start. Turn it off and on again."}</p>`;
+    if (tries > 0) setTimeout(() => void renderMcp(tries - 1), 400);
     return;
   }
   const cmd = `claude mcp add --transport http shift http://127.0.0.1:${st.port}/mcp --header "Authorization: Bearer ${st.token}"`;
@@ -1527,12 +1528,22 @@ export function initSettings(c: Ctx) {
       }
       case "mcp-copy": {
         const field = document.querySelector<HTMLInputElement>(".mcp-command");
-        if (field) await navigator.clipboard.writeText(field.value);
-        toast("Copied the command");
+        if (!field) return;
+        try {
+          await navigator.clipboard.writeText(field.value);
+          toast("Copied the command");
+        } catch (err) {
+          toast(`Couldn't copy the command: ${err}`, { kind: "error" });
+        }
         return;
       }
       case "mcp-token":
-        await invoke("mcp_regenerate_token");
+        try {
+          await invoke("mcp_regenerate_token");
+          toast("New token: run the command in Claude Code again");
+        } catch (err) {
+          toast(`Couldn't make a new token: ${err}`, { kind: "error" });
+        }
         return void renderMcp();
       case "reset-writing-rules":
         setSetting("ai.writingRules", DEFAULT_WRITING_RULES);
