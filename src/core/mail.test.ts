@@ -23,6 +23,8 @@ type Stored = {
   labels: Set<string>;
   /** Its newest email is an unsent draft. */
   draft?: boolean;
+  /** The draft's message id, which Gmail changes on every save. */
+  draftId?: string;
 };
 
 /** Gmail-like mailboxes in memory, answering the Tauri commands the core uses, with events like the real backend's. */
@@ -103,7 +105,7 @@ function fakeBackend(mail: Stored[], { listed = Infinity, page = 2 } = {}) {
       return [
         {
           // A draft and the email it's sent as are different messages, as in Gmail.
-          id: s.draft ? `${id}-draft` : `${id}-0`,
+          id: s.draft ? (s.draftId ?? `${id}-draft`) : `${id}-0`,
           draft: s.draft,
           sender: s.from,
           recipients: account,
@@ -458,6 +460,28 @@ test("a draft that's been sent counts as a change to the open conversation", asy
   backend.emit("mail-changed");
   await refreshed;
   expect(await core.openChanged()).toBe(true);
+});
+
+test("while replying, a saved draft isn't a change to the open conversation, but its sent email is", async () => {
+  const { core, backend, next } = setup();
+  const t2 = backend.mail.find((s) => s.id === "t2")!;
+  t2.draft = true;
+  await core.loadThreads();
+  await core.openThread("t2");
+
+  const refresh = async () => {
+    const refreshed = next("refreshed");
+    backend.emit("mail-changed");
+    await refreshed;
+  };
+  t2.draftId = "t2-draft-2";
+  await refresh();
+  expect(await core.openChanged(true)).toBe(false);
+  expect(await core.openChanged()).toBe(true);
+
+  t2.draft = false;
+  await refresh();
+  expect(await core.openChanged(true)).toBe(true);
 });
 
 test("switching threads clears the previous reply context even when the new thread fails to load", async () => {
