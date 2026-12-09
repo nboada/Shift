@@ -16,13 +16,14 @@ export const textToHtml = (text: string) =>
 /**
  * The HTML signature as one block in the editor. It holds no markup of its own: the editor shows a sandboxed preview
  * and `emailHtml` swaps the placeholder for the signature at save/send time, so its HTML never runs in the app.
+ * Reopened drafts bring it back from the `div.signature` that `emailHtml` wrote.
  */
 export const Signature = Node.create({
   name: "signature",
   group: "block",
   atom: true,
   selectable: true,
-  parseHTML: () => [{ tag: "div[data-signature]" }],
+  parseHTML: () => [{ tag: "div[data-signature]" }, { tag: "div.signature", priority: 60 }],
   renderHTML: () => ["div", { "data-signature": "" }],
 });
 

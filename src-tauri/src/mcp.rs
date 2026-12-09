@@ -563,10 +563,21 @@ fn with_signature(
         if html.is_empty() {
             return (body.to_owned(), None);
         }
-        let lines: Vec<String> = body.lines().map(escape_html).collect();
+        // The composer's shape (`emailHtml` in compose.ts): spaced paragraphs, an empty line, then `div.signature`,
+        // which a reopened draft turns back into the signature block.
+        let paragraphs: String = body
+            .lines()
+            .map(|l| match l.trim() {
+                "" => r#"<p style="margin:0"><br></p>"#.to_owned(),
+                _ => format!(r#"<p style="margin:0">{}</p>"#, escape_html(l)),
+            })
+            .collect();
+        let text = format!("{body}\n\n-- \n{}", crate::otp::html_text(&html).trim());
         return (
-            body.to_owned(),
-            Some(format!("{}<div>{html}</div>", lines.join("<br>"))),
+            text,
+            Some(format!(
+                r#"{paragraphs}<p style="margin:0"><br></p><div class="signature">{html}</div>"#
+            )),
         );
     }
     match field(text) {
@@ -595,6 +606,13 @@ fn plain_html(html: &str) -> bool {
             .collect();
         ["p", "br", "div", "span"].contains(&name.to_ascii_lowercase().as_str())
     })
+}
+
+/// Plain paragraphs above a `div.signature`, whatever the signature holds: a new body can replace them and get the
+/// account's signature again.
+fn signed_plain(html: &str) -> bool {
+    html.split_once(r#"<div class="signature">"#)
+        .is_some_and(|(above, _)| plain_html(above))
 }
 
 /// `DEFAULTS.composer.undoSendSeconds` in src/settings.ts.
@@ -1115,6 +1133,9 @@ impl<R: Runtime> Shift<R> {
         }
         let (body, html) = match &c.body {
             None => (full_text(m), m.html.clone()),
+            Some(body) if m.html.as_deref().is_some_and(signed_plain) => {
+                with_signature(body, &settings::load(&s.dir), &a.email)
+            }
             Some(body) if m.html.as_deref().is_none_or(plain_html) => (body.clone(), None),
             Some(_) => anyhow::bail!(
                 "This draft has formatting a plain-text body would lose. Leave out `body` to keep it, or edit it in Shift"
@@ -1763,10 +1784,13 @@ mod tests {
             "accounts": { "a@x": { "signature": { "mode": "html", "text": "", "html": "<b>Nic</b>" } } }
         });
         let (text, html) = with_signature("1 < 2\nbye", &prefs, "a@x");
-        assert_eq!(text, "1 < 2\nbye");
+        assert_eq!(text, "1 < 2\nbye\n\n-- \nNic");
         assert_eq!(
             html.as_deref(),
-            Some("1 &lt; 2<br>bye<div><b>Nic</b></div>")
+            Some(concat!(
+                r#"<p style="margin:0">1 &lt; 2</p><p style="margin:0">bye</p>"#,
+                r#"<p style="margin:0"><br></p><div class="signature"><b>Nic</b></div>"#
+            ))
         );
     }
 
@@ -2082,6 +2106,17 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message.contains("body"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_signed_draft_keeps_its_signature_under_a_new_body() {
+        let html = r#"<p style="margin:0">Hi</p><p style="margin:0"><br></p><div class="signature"><table><tr><td><img src="x"></td></tr></table></div>"#;
+        assert!(signed_plain(html));
+        assert!(!plain_html(html));
+        assert!(!signed_plain(
+            r#"<p><b>Hi</b></p><div class="signature">Nic</div>"#
+        ));
+        assert!(!signed_plain("<p>Hi</p>"));
     }
 
     #[test]
