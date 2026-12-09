@@ -2938,9 +2938,11 @@ mail.subscribe((e) => {
       const redraw = redrawOpenThread;
       redrawOpenThread = false;
       if (!open || compose.state?.inline || mail.mailbox === "DRAFT" || mail.mailbox === "SCHEDULED") return;
+      // A reply being written to it saves its draft every pause, so only a real email redraws it until it's closed.
+      const writing = (compose.state?.thread ?? compose.state?.context?.thread_id) === open.id;
       // Redrawn when its emails changed, not only their count: a sent draft becomes the sent email in its place.
-      if (redraw || open.count !== mail.messages.length) void openThread(open.id);
-      else void mail.openChanged().then((changed) => changed && !compose.state?.inline && openThread(open.id));
+      if (redraw || (!writing && open.count !== mail.messages.length)) void openThread(open.id);
+      else void mail.openChanged(writing).then((changed) => changed && !compose.state?.inline && openThread(open.id));
       return;
     }
     case "error":
