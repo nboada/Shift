@@ -640,6 +640,10 @@ button.primary:disabled { opacity: 0.6; }
 .code-chip:hover { background: var(--hover); }
 .code-chip .ti { color: var(--accent); font-size: 13px; }
 .message header .code-chip { align-self: center; margin-left: auto; }
+.unsub-chip { flex: none; align-self: center; padding: 1px 8px; border: 1px solid var(--card-line); border-radius: 999px; background: var(--card); color: var(--muted); font: inherit; font-size: 12px; line-height: 18px; white-space: nowrap; }
+.unsub-chip:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.message header .unsub-chip { margin-left: auto; }
+.message header .unsub-chip + .code-chip { margin-left: 0; }
 .row-labels { flex: none; display: flex; gap: 4px; }
 .row-label { display: inline-flex; align-items: center; gap: 5px; max-width: 110px; padding: 1px 7px; border-radius: 4px; background: var(--hover); color: var(--muted); font-size: 11px; font-weight: 500; line-height: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-label.more { padding: 1px 6px; }

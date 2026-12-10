@@ -503,8 +503,14 @@ async function openThread(id: string) {
     syncToolbar();
     renderMessages(reader, mail.messages, thread?.account ?? defaultAccount());
     reader.querySelectorAll(".message > header").forEach((header, i) => {
-      const code = mail.messages[i]?.code;
-      if (code) header.querySelector("time")?.insertAdjacentHTML("beforebegin", codeChip(code));
+      const m = mail.messages[i];
+      const time = header.querySelector("time");
+      if (m?.unsubscribe)
+        time?.insertAdjacentHTML(
+          "beforebegin",
+          `<button type="button" class="unsub-chip" data-unsubscribe="${esc(m.id)}">Unsubscribe</button>`,
+        );
+      if (m?.code) time?.insertAdjacentHTML("beforebegin", codeChip(m.code));
     });
     reader.scrollTop = 0;
     scrollToLatest();
@@ -512,6 +518,8 @@ async function openThread(id: string) {
 }
 
 reader.addEventListener("click", (e) => {
+  const unsub = (e.target as Element).closest<HTMLButtonElement>("[data-unsubscribe]");
+  if (unsub) return void unsubscribe(unsub);
   const chip = (e.target as Element).closest<HTMLElement>("[data-code]");
   if (chip)
     void copyCode(
@@ -519,6 +527,24 @@ reader.addEventListener("click", (e) => {
       mail.threads.find((t) => t.id === mail.selected),
     );
 });
+
+async function unsubscribe(button: HTMLButtonElement) {
+  const t = mail.threads.find((t) => t.id === mail.selected);
+  if (!t) return;
+  button.disabled = true;
+  try {
+    const how = await invoke<string>("unsubscribe", { account: t.account, message: button.dataset.unsubscribe });
+    if (how === "opened") {
+      button.disabled = false;
+      return void toast("Finish unsubscribing on the page that opened in your browser", { kind: "info" });
+    }
+    button.textContent = "Unsubscribed";
+    toast("Unsubscribed", { kind: "success" });
+  } catch (err) {
+    button.disabled = false;
+    toast(`Couldn't unsubscribe: ${err}`, { kind: "error" });
+  }
+}
 
 /** Copies a one-time code (unless a notification already did), then archives its email if Settings → Inbox says so. */
 async function copyCode(code: string, t: Thread | undefined, copied = false) {

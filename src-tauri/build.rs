@@ -52,6 +52,7 @@ fn main() {
             "search",
             "send",
             "rsvp",
+            "unsubscribe",
             "get_settings",
             "search_local",
             "suggest_senders",

@@ -551,6 +551,19 @@ pub fn seed(conn: &mut Connection) -> Result<()> {
                 &[("Homepage wireframes v2.png", "image/png", WIREFRAMES, None)],
             ),
             "t05" => attach(t, 0, &[("logo.png", "image/png", LOGO, Some("logo@demo"))]),
+            "t06" => {
+                if let Some(p) = t.messages[0].payload.as_mut() {
+                    for (name, value) in [
+                        ("List-Unsubscribe", "<https://example.com/unsubscribe>"),
+                        ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click"),
+                    ] {
+                        p.headers.push(gmail::Header {
+                            name: name.into(),
+                            value: value.into(),
+                        });
+                    }
+                }
+            }
             "t21" => {
                 let ics = sprint_planning();
                 attach(

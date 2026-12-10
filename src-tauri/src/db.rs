@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
   sender TEXT NOT NULL, recipients TEXT NOT NULL, cc TEXT NOT NULL, date INTEGER NOT NULL,
   subject TEXT NOT NULL, message_id TEXT NOT NULL, refs TEXT NOT NULL,
-  html TEXT, text TEXT, reply_to TEXT NOT NULL DEFAULT '', ics TEXT, draft INTEGER NOT NULL DEFAULT 0);
+  html TEXT, text TEXT, reply_to TEXT NOT NULL DEFAULT '', ics TEXT, draft INTEGER NOT NULL DEFAULT 0,
+  unsubscribe TEXT);
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id, date);
 CREATE TABLE IF NOT EXISTS attachments (
   message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE, idx INTEGER NOT NULL,
@@ -52,7 +53,7 @@ CREATE INDEX IF NOT EXISTS imap_refs_id ON imap_refs(id);
 ";
 
 /// Schema version, kept in `PRAGMA user_version`. Bump it and add an `if version < N` step to `open` for each change.
-const VERSION: i64 = 8;
+const VERSION: i64 = 9;
 
 pub fn open(path: &std::path::Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
@@ -126,6 +127,17 @@ pub fn open(path: &std::path::Path) -> Result<Connection> {
                SELECT id, substr(rest, 1, instr(rest, ' ') - 1), substr(rest, instr(rest, ' ') + 1)
                FROM split WHERE rest <> '')
              INSERT OR IGNORE INTO imap_refs (ref, id) SELECT ref, id FROM split WHERE ref <> ''",
+        )?;
+    }
+    if version < 9 {
+        add_column(&tx, "messages", "unsubscribe TEXT")?;
+        // The header wasn't kept: fetch the last month's Gmail inbox again so its newsletters get the button.
+        // shortcut: older mail and IMAP mail cached before this keep no button, refetch them if anyone misses it.
+        tx.execute(
+            "UPDATE threads SET full = 0 WHERE full = 1 AND date > ?1
+               AND id IN (SELECT thread_id FROM thread_labels WHERE label_id = 'INBOX')
+               AND NOT EXISTS (SELECT 1 FROM meta WHERE k = 'imap')",
+            [crate::now_ms() - 30 * 86_400_000],
         )?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {VERSION}"))?;
@@ -486,12 +498,13 @@ pub fn upsert_thread(conn: &mut Connection, t: &gmail::Thread, full: bool) -> Re
     tx.execute("DELETE FROM messages WHERE thread_id = ?1", [&t.id])?;
     for m in &t.messages {
         tx.execute(
-            "INSERT INTO messages (id, thread_id, sender, recipients, cc, date, subject, message_id, refs, html, text, reply_to, ics, draft)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO messages (id, thread_id, sender, recipients, cc, date, subject, message_id, refs, html, text, reply_to, ics, draft, unsubscribe)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 m.id, t.id, m.header("From"), m.header("To"), m.header("Cc"), m.date_ms(), m.header("Subject"),
                 m.header("Message-ID"), m.header("References"), m.body("text/html"), m.body("text/plain"), m.header("Reply-To"),
-                m.calendar(), m.label_ids.iter().any(|l| l == "DRAFT")
+                m.calendar(), m.label_ids.iter().any(|l| l == "DRAFT"),
+                crate::unsubscribe::pick(&m.header("List-Unsubscribe"), &m.header("List-Unsubscribe-Post"))
             ],
         )?;
         for (i, a) in m.attachments().into_iter().enumerate() {
@@ -1035,6 +1048,8 @@ pub struct MessageRow {
     pub(crate) reply_to: String,
     /// An unsent draft of the user's, which the reader marks and offers to edit or delete.
     pub(crate) draft: bool,
+    /// The sender offers a way to unsubscribe (`unsubscribe` command).
+    pub(crate) unsubscribe: bool,
     pub attachments: Vec<AttachmentRow>,
     /// The calendar event, when the email is an invite or an answer to one.
     pub invite: Option<crate::invite::Invite>,
@@ -1053,7 +1068,7 @@ pub struct AttachmentRow {
 
 pub fn messages(conn: &Connection, thread: &str) -> Result<Vec<MessageRow>> {
     let mut st = conn.prepare_cached(
-        "SELECT id, sender, recipients, cc, date, subject, message_id, refs, html, text, reply_to, ics, draft
+        "SELECT id, sender, recipients, cc, date, subject, message_id, refs, html, text, reply_to, ics, draft, unsubscribe IS NOT NULL
          FROM messages WHERE thread_id = ?1 ORDER BY date",
     )?;
     let me = get_meta(conn, "email")?.unwrap_or_default();
@@ -1083,6 +1098,7 @@ pub fn messages(conn: &Connection, thread: &str) -> Result<Vec<MessageRow>> {
             text,
             reply_to: r.get(10)?,
             draft,
+            unsubscribe: r.get(13)?,
             attachments: Vec::new(),
             invite: ics.and_then(|ics| crate::invite::parse(&ics, &me)),
             code,
@@ -1125,6 +1141,17 @@ pub fn invite_source(conn: &Connection, message: &str) -> Result<(String, String
     )
     .optional()?
     .ok_or_else(|| anyhow::anyhow!("This email has no invite"))
+}
+
+/// How to unsubscribe from the list that sent a message (`unsubscribe::pick`).
+pub fn unsubscribe(conn: &Connection, message: &str) -> Result<String> {
+    conn.query_row(
+        "SELECT unsubscribe FROM messages WHERE id = ?1 AND unsubscribe IS NOT NULL",
+        [message],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| anyhow::anyhow!("This email has no unsubscribe link"))
 }
 
 /// The answer last sent from Shift for an event: (its version, the `PARTSTAT`).

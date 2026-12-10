@@ -43,6 +43,8 @@ export type Message = {
   draft?: boolean;
   /** The one-time code in the email, while it's fresh. */
   code?: string | null;
+  /** The sender is a mailing list that offers a way to unsubscribe (the `unsubscribe` command). */
+  unsubscribe?: boolean;
 };
 export type Fields = { to?: string; cc?: string; bcc?: string; subject?: string; body?: string };
 export type Scheduled = {

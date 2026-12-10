@@ -818,6 +818,11 @@ pub fn to_gmail(id: &str, date: i64, raw: &[u8], labels: &[String]) -> Option<gm
             bracketed(m.in_reply_to().iter().flat_map(mail_parser::TextList::iter)).join(" "),
         ),
     ];
+    for name in ["List-Unsubscribe", "List-Unsubscribe-Post"] {
+        if let Some(h) = m.headers().get(name) {
+            headers.push(header(name, String::from_utf8_lossy(h.raw_value()).trim()));
+        }
+    }
     headers.append(&mut payload.headers);
     payload.headers = headers;
     Some(gmail::Message {

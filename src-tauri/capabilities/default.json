@@ -52,6 +52,7 @@
     "allow-search",
     "allow-send",
     "allow-rsvp",
+    "allow-unsubscribe",
     "allow-get-settings",
     "allow-search-local",
     "allow-suggest-senders",

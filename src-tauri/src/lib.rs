@@ -11,6 +11,7 @@ mod invite;
 mod mcp;
 mod otp;
 mod settings;
+mod unsubscribe;
 mod updates;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -2734,6 +2735,54 @@ async fn rsvp(
     Ok(())
 }
 
+/// Unsubscribes from the list that sent `message`: one-click when the sender allows it, otherwise by emailing the
+/// address it gives. Returns `"done"`, or `"opened"` when only a web page can do it and it was opened in the browser.
+#[tauri::command]
+async fn unsubscribe(
+    app: AppHandle,
+    s: tauri::State<'_, State>,
+    account: String,
+    message: String,
+) -> R<String> {
+    let a = s.account(&account)?;
+    let target = db::unsubscribe(&a.db(), &message)?;
+    if let Some(url) = target.strip_prefix("POST ") {
+        if !s.demo {
+            s.http
+                .post(url)
+                .form(&[("List-Unsubscribe", "One-Click")])
+                .send()
+                .await?
+                .error_for_status()?;
+        }
+    } else if target
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("mailto:"))
+    {
+        let (to, subject, body) = unsubscribe::mailto(&target);
+        let draft = Draft {
+            to,
+            subject: if subject.is_empty() {
+                "Unsubscribe".into()
+            } else {
+                subject
+            },
+            body: if body.is_empty() {
+                "Unsubscribe".into()
+            } else {
+                body
+            },
+            ..Draft::default()
+        };
+        deliver(&s, &a, &draft, None).await?;
+        spawn_sync(&app);
+    } else {
+        tauri_plugin_opener::open_url(&target, None::<&str>)?;
+        return Ok("opened".into());
+    }
+    Ok("done".into())
+}
+
 fn has_recipients(d: &Draft) -> bool {
     [&d.to, &d.cc, &d.bcc]
         .iter()
@@ -3563,6 +3612,7 @@ pub fn run() {
             search,
             send,
             rsvp,
+            unsubscribe,
             get_settings,
             search_local,
             suggest_senders,
