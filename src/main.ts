@@ -20,7 +20,7 @@ import {
   signatureFor,
   stepZoom,
 } from "./settings";
-import { SETTINGS_SECTIONS, closeSettings, initSettings, openSettings, settingsOpen } from "./settings-ui";
+import { SETTINGS_SECTIONS, accountFace, closeSettings, initSettings, openSettings, settingsOpen } from "./settings-ui";
 import { arrange } from "./sidebar";
 import { textToHtml } from "./compose";
 import { createEditor, foldReplyQuote } from "./editor";
@@ -112,7 +112,7 @@ const keyLabel = (action: string) => shortcutLabels[action];
 
 /** An account's small round avatar: its initial in its colour. */
 const accountAvatar = (a: string) =>
-  `<span class="acct-av acct-${accountSettings(a).color}" aria-hidden="true">${esc(accountName(a).trim().charAt(0).toUpperCase() || "?")}</span>`;
+  `<span class="acct-av acct-${accountSettings(a).color}" aria-hidden="true">${accountFace(a, accountName(a))}</span>`;
 
 /** The one account on screen, when the list is narrowed to a single account. */
 const scopedAccount = () => (mail.scope?.length === 1 ? mail.scope[0] : null);

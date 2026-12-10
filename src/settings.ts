@@ -102,6 +102,8 @@ export type AccountSettings = {
   color: string;
   unified: boolean;
   signature?: SignatureSettings;
+  /** A picture shown instead of the account's initial: a small PNG data URL (`avatarFromFile`). */
+  avatar?: string;
 };
 export type SignatureSettings = { mode: "text" | "html"; text: string; html: string };
 

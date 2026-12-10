@@ -336,6 +336,22 @@ const signatureFields = (
       ? `<textarea ${bind("text")} rows="4" placeholder="Your name, role, phone…">${esc(sig.text)}</textarea>`
       : "";
 
+/** What goes inside an account's round avatar: its picture, or the first letter of `label`. */
+export function accountFace(email: string, label: string) {
+  const { avatar } = accountSettings(email);
+  return avatar ? `<img src="${esc(avatar)}" alt="" />` : esc(label.trim().charAt(0).toUpperCase() || "?");
+}
+
+/** The picture squared off (centre crop) and shrunk to 96 px, small enough to keep in settings and sync via iCloud. */
+async function avatarFromFile(file: File) {
+  const img = await createImageBitmap(file);
+  const side = Math.min(img.width, img.height);
+  const canvas = Object.assign(document.createElement("canvas"), { width: 96, height: 96 });
+  canvas.getContext("2d")!.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 96, 96);
+  img.close();
+  return canvas.toDataURL("image/png");
+}
+
 function accountDetail(email: string) {
   const a = accountSettings(email);
   const link = (icon: string, label: string, where: string, target?: string) =>
@@ -356,6 +372,14 @@ function accountDetail(email: string) {
           "Account title",
           `<input type="text" data-account-key="title" value="${esc(a.title)}" placeholder="e.g. Work" />`,
           "Only you see it, in the sidebar.",
+        ) +
+        row(
+          "Picture",
+          `<span class="account-avatar acct-${a.color}">${accountFace(email, a.title || email)}</span>
+          <button class="secondary" data-cmd="pick-avatar">Choose…</button>${
+            a.avatar ? `<button class="secondary" data-cmd="remove-avatar">Remove</button>` : ""
+          }`,
+          "Shown instead of the initial.",
         ) +
         row(
           "Colour",
@@ -409,7 +433,7 @@ const render: Record<string, () => string> = {
     const rows = ctx.accounts().map((email) => {
       const a = accountSettings(email);
       return `<button class="account-row" data-cmd="open-account" data-email="${esc(email)}">
-        ${sortable ? `<i class="ti ti-grip-vertical account-grip" data-tip="Drag to reorder" aria-hidden="true"></i>` : ""}<span class="account-avatar acct-${a.color}">${esc((a.title || email).charAt(0).toUpperCase())}</span>
+        ${sortable ? `<i class="ti ti-grip-vertical account-grip" data-tip="Drag to reorder" aria-hidden="true"></i>` : ""}<span class="account-avatar acct-${a.color}">${accountFace(email, a.title || email)}</span>
         <span class="setting-text"><strong>${esc(a.title || email)}</strong><span>${a.title ? `${esc(email)} · ` : ""}${ctx.isImap(email) ? "IMAP" : "Gmail"}</span></span>
         <i class="ti ti-chevron-right"></i>
       </button>`;
@@ -1467,6 +1491,25 @@ export function initSettings(c: Ctx) {
       case "open-account":
         if (sortedJustNow) return;
         accountOpen = b.dataset.email!;
+        return show("accounts");
+      case "pick-avatar": {
+        const email = accountOpen;
+        if (!email) return;
+        const input = Object.assign(document.createElement("input"), { type: "file", accept: "image/*" });
+        input.onchange = async () => {
+          const file = input.files?.[0];
+          if (!file) return;
+          try {
+            setAccountSetting(email, "avatar", await avatarFromFile(file));
+            show("accounts");
+          } catch {
+            toast("Couldn't read that picture", { kind: "error" });
+          }
+        };
+        return input.click();
+      }
+      case "remove-avatar":
+        if (accountOpen) setAccountSetting(accountOpen, "avatar", undefined);
         return show("accounts");
       case "close-account":
         accountOpen = null;
