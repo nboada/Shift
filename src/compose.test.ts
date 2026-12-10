@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { type Editor, getSchema } from "@tiptap/core";
-import { swapSignature } from "./core/composer";
+import { signatureBlock, swapSignature } from "./core/composer";
 import { accountSettings, settings } from "./settings";
 import { Node } from "@tiptap/pm/model";
 import { docToText, emailHtml, extensions, hasMessage, messageEnd, textToHtml } from "./compose";
@@ -112,5 +112,21 @@ test("switching From inserts a new signature above the forwarded original", () =
     expect(insertions).toEqual([[content.firstChild!.nodeSize, "<p></p><p>-- </p><p>Sam</p>"]]);
   } finally {
     delete settings.accounts[to];
+  }
+});
+
+test("each account's HTML signature is its own block, so the editor redraws its preview", () => {
+  const a = "a@example.com";
+  const b = "b@example.com";
+  settings.composer.signatureMode = "html";
+  settings.composer.signatureHtml = "<b>Default</b>";
+  settings.accounts[b] = { ...accountSettings(b), signature: { mode: "html", text: "", html: "<b>B</b>" } };
+  try {
+    expect(signatureBlock(a)).toBe('<p></p><div data-signature="a@example.com"></div>');
+    expect(signatureBlock(b)).not.toBe(signatureBlock(a));
+  } finally {
+    delete settings.accounts[b];
+    settings.composer.signatureMode = "text";
+    settings.composer.signatureHtml = "";
   }
 });

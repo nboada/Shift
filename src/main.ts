@@ -36,7 +36,15 @@ import AirDatepicker from "air-datepicker";
 import localeEnModule from "air-datepicker/locale/en";
 import { attachmentButton, fileIcon } from "./attachments";
 import { type Fields, type Message, type Thread, SECTIONS, SYSTEM, createMailCore } from "./core/mail";
-import { AI_EDITS, type ComposeState, createComposer, editorContent, ownText, swapSignature } from "./core/composer";
+import {
+  AI_EDITS,
+  type ComposeState,
+  DEFAULT_SIGNATURE,
+  createComposer,
+  editorContent,
+  ownText,
+  swapSignature,
+} from "./core/composer";
 import {
   type ReplyKind,
   ACCORDION,
@@ -1465,7 +1473,7 @@ const editor = createEditor(
   $("#compose-body"),
   $("#format-bar"),
   () => compose.touch(),
-  () => signatureFor(compose.state?.account).html,
+  (source) => signatureFor(source || compose.state?.signature).html,
   renderQuote,
 );
 const suggestContacts = (q: string) => invoke<string[]>("suggest_contacts", { query: q }).catch(() => [] as string[]);
@@ -1503,9 +1511,9 @@ $("#from-row").addEventListener("click", (e) => {
   const b = (e.target as Element).closest<HTMLElement>("[data-from]");
   const state = compose.state;
   if (!b || !state || b.dataset.from === state.account) return;
-  const prev = state.account;
+  const prev = state.signature;
   compose.setAccount(b.dataset.from!);
-  swapSignature(editor, prev, state.account);
+  swapSignature(editor, prev, state.signature);
   renderFromRow();
   compose.touch();
 });
@@ -1637,7 +1645,7 @@ const compose = createComposer(mail, {
   opening: hideDraftPill,
   show: showComposer,
   hide: detachComposer,
-  read: () => ({ fields: currentFields(), ...editorContent(editor, compose.state?.account) }),
+  read: () => ({ fields: currentFields(), ...editorContent(editor, compose.state?.signature) }),
   status: draftStatus,
   error: composeError,
   files: renderComposeFiles,
@@ -1901,6 +1909,35 @@ function renderComposeFiles() {
 }
 
 $("#compose-attach").addEventListener("click", () => fileInput.click());
+
+// Any saved signature can go on any email: the default, or one an account has of its own.
+$("#compose-signature").addEventListener("click", (e) => {
+  const s = compose.state;
+  if (!s) return;
+  const anchor = e.currentTarget as HTMLElement;
+  const own = mail.accounts.filter((a) => settings.accounts[a]?.signature);
+  const current = own.includes(s.signature) ? s.signature : DEFAULT_SIGNATURE;
+  const items: MenuItem[] = [
+    { id: DEFAULT_SIGNATURE, label: "Default", icon: "signature", checked: current === DEFAULT_SIGNATURE },
+    ...own.map(
+      (a): MenuItem => ({
+        id: a,
+        label: accountName(a),
+        icon: "",
+        acct: accountSettings(a).color,
+        checked: current === a,
+      }),
+    ),
+  ];
+  const r = anchor.getBoundingClientRect();
+  showMenu("Signature", items, { x: r.left, y: r.bottom + 6 }, (key) => {
+    if (key === current) return;
+    swapSignature(editor, s.signature, key);
+    s.signature = key;
+    compose.touch();
+  });
+  menuAnchor = anchor;
+});
 fileInput.addEventListener("change", () => {
   void compose.addFiles([...(fileInput.files ?? [])]);
   fileInput.value = "";

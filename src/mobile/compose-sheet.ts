@@ -66,7 +66,7 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
     $(".mc-body"),
     $(".mc-float"),
     () => compose.touch(),
-    () => signatureFor(compose.state?.account).html,
+    (source) => signatureFor(source || compose.state?.signature).html,
     renderQuote,
   );
   const suggest = (q: string) => invoke<string[]>("suggest_contacts", { query: q }).catch(() => [] as string[]);
@@ -152,7 +152,7 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
         () => {},
       );
     },
-    read: () => ({ fields: fields(), ...editorContent(editor, compose.state?.account) }),
+    read: () => ({ fields: fields(), ...editorContent(editor, compose.state?.signature) }),
     status,
     error,
     files: renderFiles,
@@ -303,7 +303,7 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
           checked: a === s.account,
           run: () => {
             if (a === s.account) return;
-            const prev = s.account;
+            const prev = s.signature;
             compose.setAccount(a);
             swapSignature(editor, prev, a);
             renderFrom();

@@ -78,7 +78,8 @@ export function createEditor(
   element: HTMLElement,
   bar: HTMLElement,
   onChange: () => void,
-  signatureHtml: () => string,
+  /** The HTML of the signature a block names ("" for one reopened from a draft). */
+  signatureHtml: (source: string) => string,
   renderQuote: (frame: HTMLIFrameElement, html: string) => void,
 ) {
   const linkInput = bar.querySelector<HTMLInputElement>("input")!;
@@ -103,16 +104,18 @@ export function createEditor(
       }),
       QuoteFold,
       Signature.extend({
-        addNodeView: () => () => {
-          const dom = document.createElement("div");
-          dom.className = "compose-signature";
-          const frame = document.createElement("iframe");
-          frame.setAttribute("sandbox", "allow-same-origin");
-          frame.title = "Signature";
-          dom.append(frame);
-          renderSignaturePreview(frame, signatureHtml());
-          return { dom };
-        },
+        addNodeView:
+          () =>
+          ({ node }) => {
+            const dom = document.createElement("div");
+            dom.className = "compose-signature";
+            const frame = document.createElement("iframe");
+            frame.setAttribute("sandbox", "allow-same-origin");
+            frame.title = "Signature";
+            dom.append(frame);
+            renderSignaturePreview(frame, signatureHtml(node.attrs.source));
+            return { dom };
+          },
       }),
       Extension.create({
         name: "composerKeys",

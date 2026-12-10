@@ -22,6 +22,8 @@ export type ComposeOptions = {
   touched?: boolean;
   /** Which account sends it. Replies use the thread's account. */
   account?: string;
+  /** Which saved signature it carries: an account's address (its own, else the default) or `DEFAULT_SIGNATURE`. */
+  signature?: string;
   attachments?: OutFile[];
   /** A scheduled email being edited: its send time, which closing the composer keeps. */
   resumeAt?: number | null;
@@ -66,10 +68,14 @@ export type ComposeView = {
   where(): string;
 };
 
-/** The account's signature block ("-- " separator for text, the email convention), or "" if it has none. */
-export function signatureBlock(account: string) {
-  const sig = signatureFor(account);
-  if (sig.mode === "html") return sig.html.trim() ? "<p></p><div data-signature></div>" : "";
+/** Picks the default signature from Settings → Composer, whatever the account. No address is spelled like this. */
+export const DEFAULT_SIGNATURE = "default";
+
+/** The signature block for `key` (an account's address or `DEFAULT_SIGNATURE`; "-- " separator for text, the email
+ * convention), or "" if it's empty. */
+export function signatureBlock(key: string) {
+  const sig = signatureFor(key);
+  if (sig.mode === "html") return sig.html.trim() ? `<p></p><div data-signature="${key.replace(/"/g, "&quot;")}"></div>` : "";
   return sig.text.trim() ? `<p></p>${textToHtml(`-- \n${sig.text.trim()}`)}` : "";
 }
 
@@ -77,8 +83,8 @@ export function signatureBlock(account: string) {
 export const signature = (account: string) => "<p></p>" + signatureBlock(account);
 
 /** The editor's email as sent, HTML plus a plain-text version, and how much the user wrote in it. */
-export function editorContent(editor: Editor, account: string | undefined) {
-  const sigHtml = signatureFor(account).html;
+export function editorContent(editor: Editor, signature: string | undefined) {
+  const sigHtml = signatureFor(signature).html;
   const sigText =
     new DOMParser().parseFromString(sigHtml.replace(/<br\s*\/?>/gi, "\n"), "text/html").body.textContent ?? "";
   const own = editor.state.doc.textBetween(0, messageEnd(editor.state.doc), " ").replace(/\s+/g, " ").trim();
@@ -104,7 +110,8 @@ export function sendWarning(subject: string, own: string, files: number): { titl
   return null;
 }
 
-/** After a From change: the new account's signature replaces the old one, unless the old block no longer appears as inserted (edited). */
+/** After a From change or a signature pick: the `to` signature replaces the `from` one, unless the old block no longer
+ * appears as inserted (edited). */
 export function swapSignature(editor: Editor, from: string, to: string) {
   const before = signatureBlock(from);
   const after = signatureBlock(to);
@@ -114,7 +121,8 @@ export function swapSignature(editor: Editor, from: string, to: string) {
   }
   const exts = editor.extensionManager.extensions;
   const normal = (html: string) => (html ? generateHTML(generateJSON(html, exts), exts) : "");
-  const body = editor.getHTML();
+  // A reopened draft's signature came back without its account.
+  const body = editor.getHTML().replace('data-signature=""', `data-signature="${from.replace(/"/g, "&quot;")}"`);
   const previous = normal(before);
   if (!body.includes(previous)) return;
   const { from: start, to: end } = editor.state.selection;
@@ -296,10 +304,12 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       draftId: opts.draftId ?? null,
       touched: !!opts.touched,
       account: opts.account ?? mail.defaultAccount(),
+      signature: "",
       attachments: opts.attachments ?? [],
       resumeAt: opts.resumeAt ?? null,
       thread: opts.thread ?? null,
     };
+    state.signature = opts.signature ?? state.account;
     const s = state;
     await view.show(f, s);
     // One reopened after a failed save was already written in: nothing in it was there to begin with.
@@ -371,6 +381,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       if (id) return invoke("delete_draft", { account: prev, draftId: id }).catch(() => {});
     });
     s.account = account;
+    s.signature = account;
   }
 
   function recipientProblem(f: Fields) {
