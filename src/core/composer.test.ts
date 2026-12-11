@@ -327,6 +327,22 @@ test("a reply goes from the conversation's account", async () => {
   expect(ui.shown[0].state.account).toBe(WORK);
 });
 
+test("a reply sent from another account keeps its In-Reply-To but not the other mailbox's thread id", async () => {
+  const { backend, ui, compose } = setup(fakeMail({ selected: "t1", messages: [message()] }));
+  await compose.reply("reply");
+  ui.type({ body: "From work" });
+  compose.touch();
+  compose.setAccount(WORK);
+  await compose.save();
+  expect(backend.of("save_draft")[0].args).toMatchObject({
+    account: WORK,
+    draft: { thread_id: null, in_reply_to: "<m1@example.net>" },
+  });
+  compose.setAccount(ME);
+  await compose.save();
+  expect(backend.of("save_draft")[1].args).toMatchObject({ account: ME, draft: { thread_id: "t1" } });
+});
+
 test("a forward carries the original's attachments, and Send waits for them", async () => {
   const last = message({
     attachments: [

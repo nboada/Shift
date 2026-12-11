@@ -1518,11 +1518,11 @@ function showCcRows(cc: boolean, bcc: boolean) {
   $("#cc-toggle").setAttribute("aria-expanded", String(cc && bcc));
 }
 
-/** "From" chips, shown only with several accounts and not on replies (they belong to their thread's account). */
+/** "From" chips, shown only with several accounts. */
 function renderFromRow() {
   const row = $("#from-row");
   const state = compose.state;
-  row.hidden = !multi() || !state || !!state.context;
+  row.hidden = !multi() || !state;
   if (row.hidden || !state) return;
   row.querySelector(".from-choices")!.innerHTML = mail.accounts
     .map(

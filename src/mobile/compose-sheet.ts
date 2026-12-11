@@ -82,7 +82,7 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
   function renderFrom() {
     const s = compose.state;
     const row = $(".mc-from");
-    row.hidden = mail.accounts.length < 2 || !s || !!s.context;
+    row.hidden = mail.accounts.length < 2 || !s;
     if (row.hidden || !s) return;
     const a = accountSettings(s.account);
     row.querySelector("button")!.innerHTML =

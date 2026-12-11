@@ -218,6 +218,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       html: c.html,
       from_name: accountSettings(s.account).name,
       ...(s.context ?? {}),
+      thread_id: s.context?.thread_id || null,
       attachments: s.attachments,
     };
   }
@@ -369,6 +370,8 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     }
   }
 
+  const replyOrigin = new WeakMap<ComposeState, { account: string; thread_id: string }>();
+
   /** Sends from another account. A Gmail draft lives in one account, so it's deleted there (after any save already
    *  queued) and the next save creates it in the new one. */
   function setAccount(account: string) {
@@ -380,6 +383,12 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       s.draftId = null;
       if (id) return invoke("delete_draft", { account: prev, draftId: id }).catch(() => {});
     });
+    // A thread id belongs to one mailbox: from another account the reply threads by In-Reply-To alone.
+    if (s.context) {
+      const o = replyOrigin.get(s) ?? { account: prev, thread_id: s.context.thread_id };
+      replyOrigin.set(s, o);
+      s.context = { ...s.context, thread_id: account === o.account ? o.thread_id : "" };
+    }
     s.account = account;
     s.signature = account;
   }
@@ -756,7 +765,8 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
   async function aiReply(notes: string) {
     const s = state;
     if (!s?.context) throw new Error("Open a reply first");
-    const messages = await mail.loadMessages(s.account, s.context.thread_id);
+    const o = replyOrigin.get(s) ?? { account: s.account, thread_id: s.context.thread_id };
+    const messages = await mail.loadMessages(o.account, o.thread_id);
     if (s !== state) throw new Error("The reply was closed");
     const name = accountSettings(s.account).name;
     // A draft already in the conversation isn't part of it yet: only what was sent and received.
