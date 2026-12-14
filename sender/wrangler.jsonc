@@ -1,0 +1,12 @@
+// Shift's Send later sender: sends due Gmail drafts every minute so scheduled email goes out with the Mac off.
+// Deploy: cd sender && bunx wrangler deploy. Secrets: GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, TOKEN_KEY (base64, 32
+// bytes), ACCOUNTS (comma-separated addresses allowed to use it).
+{
+  "name": "shift-sender",
+  "account_id": "d2b1aef41d96a70b1eea2166fe0e0bdc",
+  "compatibility_date": "2026-11-01",
+  "main": "src/worker.js",
+  "workers_dev": true,
+  "triggers": { "crons": ["* * * * *"] },
+  "d1_databases": [{ "binding": "DB", "database_name": "shift-sender", "database_id": "81b4ada1-4a2a-46a3-b128-9aab83c02c7d" }]
+}

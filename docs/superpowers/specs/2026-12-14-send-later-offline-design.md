@@ -2,55 +2,49 @@
 
 ## Why
 
-Nic uses Send later a lot. Today a scheduled email only goes out while Shift is running: the Gmail draft is saved, a row goes in the local `scheduled` table, and `send_due` on the Mac sends it. With the Mac off or asleep, nothing sends. Shift is for Nic's own use only, so this needs no Shift server, no Google verification work and no privacy-policy change.
+Nic uses Send later a lot and needs it to work like Spark: schedule an email and it goes out on time, whatever the Mac is doing. Today a scheduled email only goes out while Shift runs. The Gmail draft is saved, a row goes in the local `scheduled` table, and `send_due` on the Mac sends it. Shift is for Nic's own use only.
 
 ## Goals
 
-- A Send later email goes out within about 5 minutes of its time, even with the Mac off.
-- Nothing is ever sent twice, and a cancelled email never goes out.
-- Gmail accounts only. That covers all three of Nic's.
+- A Send later email from a Gmail account goes out within about a minute of its time, with the Mac on, off or asleep.
+- Nothing is sent twice, and a cancelled email never goes out.
+- Nothing to set up per account, and no email content stored off the Mac.
 
-Non-goals: IMAP accounts, sending at the exact minute, any server of our own, setup inside Shift's UI.
+Non-goals: IMAP accounts, Undo send (it stays on the Mac), a status view of the server in Shift.
 
 ## Approaches
 
-- **Apps Script in each Gmail account (chosen).** A script in Nic's own Google account runs every 5 minutes and sends due drafts. It needs no server and no extra sign-in, and it's safe to run beside the Mac because sending a saved draft twice fails with a 404 instead of sending twice.
-- **Cloudflare Worker, cron and D1.** It can send at the exact minute, but it needs a second (send-only) sign-in, storage, encryption and an API, keeps full copies of emails on Cloudflare, and would have to take over sending from the Mac completely, because a raw send can go out twice.
-
-Nic picked Apps Script, with a 5-minute interval.
+- **Apps Script in each Gmail account.** No server, but it needs setting up once per account, sends up to 5 minutes late, and Shift can't see or fix it. Dropped: Nic wants it to just work.
+- **A sender on Nic's Cloudflare account (chosen).** A small Worker holds "send draft X of account Y at time T" and, once a minute, asks Gmail to send whatever is due. This is how Spark does it. Because Nic is the only user, Google's verification of a server holding tokens doesn't apply.
 
 ## Design
 
-**The marker.** A draft scheduled with Send later carries the header `X-Shift-Send-At: <RFC 3339 UTC time>`. `Draft` gains `send_at: Option<i64>`, and `build_message` adds the header when it's set. Ordinary draft saves don't set it, so any edit to a reopened draft removes the marker by itself.
+**The Worker** (`sender/`, its own Worker `shift-sender`, on workers.dev, with D1 and a `* * * * *` cron):
+- `PUT /jobs`, with body `{account, draftId, sendAt, refreshToken}`: refreshes the token, checks with Gmail (`users/me/profile`) that it belongs to `account`, and checks `account` is in the `ACCOUNTS` allowlist secret. It then stores the token encrypted (AES-GCM, key in the `TOKEN_KEY` secret) and upserts the job keyed by (account, draftId).
+- `DELETE /jobs`, with body `{account, draftId, refreshToken}`: removes the job. The token must match the stored one (SHA-256).
+- `DELETE /accounts`, with body `{account, refreshToken}`: removes the account's token and jobs. Called on sign-out.
+- The cron claims due jobs (`UPDATE … SET claimed = now WHERE claimed IS NULL`), then calls `drafts.send` for each:
+  - 2xx or 404 (already sent by the Mac, or deleted): the job is deleted.
+  - 429 or 5xx: it retries next minute, for up to 24 hours.
+  - Other errors, a dead token, or 24 hours of retries: the job is deleted, and a notice email goes to the account itself, when the token still works.
+- A claim older than 5 minutes counts as lost and is retried.
+- No shared key: holding the account's refresh token is the credential.
+- Google client id and secret are Worker secrets, from `.env.local`.
 
-**Shift (Gmail accounts, not demo):**
-- `schedule_send`: when the send is more than 2 minutes away (so Send later, not Undo send), save the draft again with the marker before adding the row. If that save fails, scheduling fails with a clear error, the same as when the first draft save fails today.
-- `reschedule` to a new later time: save the draft again with the new marker, then update the row.
-- `reschedule` to `None` (cancel, or reopen to edit): save the draft without the marker *first*. If that fails, refuse with "Couldn't cancel it, so it may still send", so a cancel never only half happens.
-- `reschedule` to now (Send now): no draft change; the Mac sends it as today.
-- The MCP `schedule_send` tool goes through the same path.
-- `send_due` doesn't change: when the script has already sent an email, the Mac gets a 404 and drops the row.
-- Update the `shortcut:` note above `send_due`.
+**Shift** (Gmail accounts, not demo, only with `composer.sendLaterServer` on, default off, device-only):
+- `schedule_send` (the composer and the MCP tool both use it): when the send is more than 60 s away, `PUT /jobs` before adding the row. If that fails, scheduling fails ("Couldn't reach the Send later server…").
+- `reschedule` to a later time: `PUT /jobs`. To `None` (cancel, or reopen to edit): `DELETE /jobs` *first*; if that fails, refuse, so a cancel never only half happens. To now: no server call.
+- Sign-out: `DELETE /accounts`, best effort, before the token is revoked.
+- `send_due` doesn't change. The Mac still sends when it's on, and whichever sender is second gets a 404.
+- The server URL is a constant; Settings → Composer gets a toggle.
+- The privacy policy gains a line on what goes to the server when the setting is on.
 
-**The script** (`scripts/send-later.gs`, plus setup steps in the README):
-- A time-driven trigger runs every 5 minutes.
-- It reads each draft's `X-Shift-Send-At`, and sends with `draft.send()` the ones that are due.
-- When a send fails, it emails Nic once for that draft (remembered in `PropertiesService`) and tries again next run.
-- Setup is once per account: paste the script, run `install()` to create the trigger, approve access.
+## Constraints
 
-## Constraints and known limits
-
-- Apps Script on a personal Gmail account can send to about 100 recipients a day, and Workspace accounts about 1,500. Its total trigger runtime is 90 minutes a day; a run every 5 minutes uses far less.
-- Recipients can see the `X-Shift-Send-At` header if they view the raw message. It's harmless, and accepted.
-- If the Mac and the script both try to send in the same moment, Gmail's draft send should let only one through. To confirm in testing.
-
-## To check first (a spike, before building)
-
-1. Gmail keeps a custom `X-` header on a draft saved through the API.
-2. Apps Script's `GmailDraft.getMessage().getHeader("X-Shift-Send-At")` reads it.
-
-If either fails, the fallback marker is a user label such as `Shift/Scheduled`, with the time in the label name.
+- Every Tauri command change follows the `build.rs` and capabilities rules (no new command is planned).
+- Cloudflare free plan: cron triggers and D1 are included.
+- The Worker sees the refresh token, which gives full access to the mailbox. It's stored encrypted, and only for allowlisted accounts.
 
 ## Left to the builder
 
-The script's exact code, the README wording, and the error text.
+The D1 schema details, the notice email's wording, and the Worker's file layout.
