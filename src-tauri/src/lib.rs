@@ -2817,6 +2817,7 @@ async fn schedule_send<Rt: tauri::Runtime>(
         .into());
     }
     let a = s.account(&account)?;
+    let id = db::add_scheduled(&a.db(), draft_id.as_deref(), send_at, &draft, &ui)?;
     if let Some(draft_id) = draft_id.as_deref()
         && sender::wanted(
             &settings::load(&s.dir),
@@ -2825,14 +2826,14 @@ async fn schedule_send<Rt: tauri::Runtime>(
             send_at,
             now_ms(),
         )
+        && let Err(e) = sender::put(&s.http, &a.email, draft_id, send_at).await
     {
-        sender::put(&s.http, &a.email, draft_id, send_at)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("{e:#}, so it isn't scheduled. Check your connection and try again")
-            })?;
+        db::reschedule(&a.db(), id, None)?;
+        return Err(anyhow::anyhow!(
+            "{e:#}, so it isn't scheduled. Check your connection and try again"
+        )
+        .into());
     }
-    let id = db::add_scheduled(&a.db(), draft_id.as_deref(), send_at, &draft, &ui)?;
     let _ = app.emit(CHANGED, ());
     send_when_due(&app, account, send_at);
     Ok(id)
@@ -2945,7 +2946,6 @@ async fn reschedule(
 ) -> R<()> {
     match send_at {
         None => unschedule_on_server(&s, &account, id).await?,
-        // Sooner than the server's minute (Send now): the Mac sends it, and the server's old job gets a 404.
         Some(at) => {
             let a = s.account(&account)?;
             if sender::wanted(
@@ -2963,6 +2963,10 @@ async fn reschedule(
                         anyhow::anyhow!("{e:#}, so its time hasn't changed. Check your connection and try again")
                     })?;
                 }
+            } else {
+                // Within the minute (Send now): the Mac sends it. Dropping the server's job keeps it from going out
+                // at the old time if this send fails; if the drop fails, that job just gets a 404 later.
+                let _ = unschedule_on_server(&s, &account, id).await;
             }
         }
     }
@@ -3422,7 +3426,25 @@ fn get_settings(s: tauri::State<State>) -> serde_json::Value {
 
 #[tauri::command(async)]
 fn set_settings(app: AppHandle, s: tauri::State<State>, value: serde_json::Value) -> R<()> {
+    let had_sender = sender::enabled(&settings::load(&s.dir));
     settings::save(&s.dir, &value)?;
+    // Turning it off takes the jobs and tokens off the server, so cancels made with it off can't leave one sending.
+    if had_sender && !sender::enabled(&value) && !s.demo {
+        let http = s.http.clone();
+        let emails: Vec<String> = s
+            .accounts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|a| a.imap.is_none())
+            .map(|a| a.email.clone())
+            .collect();
+        tauri::async_runtime::spawn(async move {
+            for email in emails {
+                sender::forget(&http, &email).await;
+            }
+        });
+    }
     mcp::apply(&app);
     if cloud::wants_sync(s.demo, &value) {
         tauri::async_runtime::spawn(async move { cloud::sync(&app).await });

@@ -12,7 +12,13 @@ use std::sync::{Mutex, PoisonError};
 use tauri::{AppHandle, Emitter, Manager};
 
 /// Paths that never leave this Mac, and are kept when a remote section replaces the local one.
-const DEVICE_ONLY: &[&str] = &["general.icloudSync", "accessibility", "onboarding", "mcp"];
+const DEVICE_ONLY: &[&str] = &[
+    "general.icloudSync",
+    "accessibility",
+    "onboarding",
+    "mcp",
+    "composer.sendLaterServer",
+];
 const SETTINGS_PREFIX: &str = "settings.";
 const ACCOUNTS_KEY: &str = "accounts";
 const MARKER_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;

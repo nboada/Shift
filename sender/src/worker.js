@@ -47,9 +47,9 @@ export default {
       .all();
     const tokens = new Map();
     for (const job of results) {
-      if (!tokens.has(job.account)) tokens.set(job.account, await accessFor(env, job.account).catch(() => null));
-      const access = tokens.get(job.account);
-      let status = 401;
+      if (!tokens.has(job.account)) tokens.set(job.account, await accessFor(env, job.account));
+      const { access, status: tokenStatus } = tokens.get(job.account);
+      let status = tokenStatus;
       if (access) {
         status = await fetch(`${GMAIL}/drafts/send`, {
           method: "POST",
@@ -108,10 +108,16 @@ async function owns(env, account, token) {
   return !row || row.token_hash === (await sha256(token)) || verified(env, account, token);
 }
 
+/** `{access}`, or the status to treat the job as having got: 401 when the token is gone or revoked, 0 (retry) when
+ * Google couldn't be asked. */
 async function accessFor(env, account) {
   const row = await env.DB.prepare("SELECT token_enc FROM accounts WHERE email = ?").bind(account).first();
-  if (!row) throw new Error("no token");
-  return refresh(env, await decrypt(env, row.token_enc));
+  if (!row) return { status: 401 };
+  try {
+    return { access: await refresh(env, await decrypt(env, row.token_enc)) };
+  } catch (e) {
+    return { status: e.revoked ? 401 : 0 };
+  }
 }
 
 async function refresh(env, refreshToken) {
@@ -124,7 +130,11 @@ async function refresh(env, refreshToken) {
       grant_type: "refresh_token",
     }),
   });
-  if (!r.ok) throw new Error(`token refresh failed: ${r.status}`);
+  if (!r.ok) {
+    const e = new Error(`token refresh failed: ${r.status}`);
+    e.revoked = r.status === 400 || r.status === 401;
+    throw e;
+  }
   return (await r.json()).access_token;
 }
 

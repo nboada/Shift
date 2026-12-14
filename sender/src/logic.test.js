@@ -10,6 +10,7 @@ test("sent, or already gone, is done", () => {
 
 test("rate limits and server errors retry for a day", () => {
   expect(outcome(429, now - 3_600_000, now)).toBe("retry");
+  expect(outcome(403, now, now)).toBe("retry");
   expect(outcome(503, now - 3_600_000, now)).toBe("retry");
   expect(outcome(0, now, now)).toBe("retry");
   expect(outcome(503, now - DAY - 1, now)).toBe("fail");
