@@ -1500,7 +1500,11 @@ mod tests {
         let all = rows(shift.list_threads(Parameters(ListThreads::default())).await);
         assert_eq!(all.len(), 21);
         assert!(all.len() <= 25);
-        let dates: Vec<&str> = all.iter().map(|t| t["date"].as_str().unwrap()).collect();
+        // Parsed: RFC 3339 strings with and without fractional seconds don't sort as text.
+        let dates: Vec<jiff::Timestamp> = all
+            .iter()
+            .map(|t| t["date"].as_str().unwrap().parse().unwrap())
+            .collect();
         assert!(dates.windows(2).all(|w| w[0] >= w[1]));
         let capped = rows(
             shift
