@@ -14,7 +14,7 @@ import Base from "../layouts/Base.astro";
     <p>When you add a Google account, Shift asks Google for permission to read, send, change and delete your Gmail mail (the scope <code>https://mail.google.com/</code>). It uses that permission for these features and nothing else:</p>
     <ul>
       <li><strong>Reading:</strong> your messages, threads, labels, attachments and drafts, to show your mailboxes and conversations.</li>
-      <li><strong>Sending and drafts:</strong> sending the emails you write, saving drafts and sending scheduled emails at the time you chose.</li>
+      <li><strong>Sending and drafts:</strong> sending the emails you write, saving drafts and sending scheduled emails at the time you chose. If you turn on Send later with the Mac off, the scheduled email's draft id, its send time and your Google sign-in token go to a sender Shift runs on Cloudflare, which keeps the token encrypted and uses it only to send those drafts and to tell you if one fails. The email itself stays in your Drafts.</li>
       <li><strong>Organising:</strong> archiving, labelling, starring, marking read or unread, moving to Spam or Trash, and creating, renaming, recolouring or deleting labels when you ask it to.</li>
       <li><strong>Permanent deletion:</strong> emptying your Trash or Spam folder when you choose Empty Trash or Empty Spam. This is the reason Shift needs full mail access rather than a narrower permission.</li>
       <li><strong>Your email address,</strong> to tell your accounts apart.</li>

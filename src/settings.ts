@@ -62,6 +62,8 @@ export const DEFAULTS = {
     undoSendSeconds: 3,
     /** Ask before sending without a subject, or with an attachment mentioned but none attached. */
     checkBeforeSend: true,
+    /** Also register Gmail Send later emails with the sender Worker (`sender/`), so they go out with the Mac off. */
+    sendLaterServer: false,
   },
   accessibility: {
     zoom: 100,

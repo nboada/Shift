@@ -1246,6 +1246,7 @@ impl<R: Runtime> Shift<R> {
             at,
             ui,
         )
+        .await
         .map_err(|e| tool_err(e.0))?;
         json(&serde_json::json!({
             "scheduled_id": id,

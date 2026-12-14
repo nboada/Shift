@@ -10,6 +10,7 @@ mod imap;
 mod invite;
 mod mcp;
 mod otp;
+mod sender;
 mod settings;
 mod unsubscribe;
 mod updates;
@@ -1616,6 +1617,9 @@ async fn remove_account(s: &State, account: &str, revoke: bool) -> anyhow::Resul
 #[tauri::command]
 async fn sign_out(app: AppHandle, s: tauri::State<'_, State>, account: String) -> R<()> {
     let email = s.account(&account)?.email.clone();
+    if !s.demo && sender::enabled(&settings::load(&s.dir)) {
+        sender::forget(&s.http, &email).await;
+    }
     remove_account(&s, &account, true).await?;
     if !s.demo {
         cloud::note_signed_out(&s.dir, &email).await;
@@ -2791,10 +2795,10 @@ fn has_recipients(d: &Draft) -> bool {
 
 /// Send later: Gmail's API has no scheduled send, so the email waits here (and in Gmail Drafts) and the sync loop
 /// sends it once due. `draft` is a `Draft`; `ui` is opaque data the composer uses to reopen it.
-#[tauri::command(async)]
-fn schedule_send<Rt: tauri::Runtime>(
+#[tauri::command]
+async fn schedule_send<Rt: tauri::Runtime>(
     app: AppHandle<Rt>,
-    s: tauri::State<State>,
+    s: tauri::State<'_, State>,
     account: String,
     draft: serde_json::Value,
     draft_id: Option<String>,
@@ -2812,13 +2816,23 @@ fn schedule_send<Rt: tauri::Runtime>(
         )
         .into());
     }
-    let id = db::add_scheduled(
-        &s.account(&account)?.db(),
-        draft_id.as_deref(),
-        send_at,
-        &draft,
-        &ui,
-    )?;
+    let a = s.account(&account)?;
+    if let Some(draft_id) = draft_id.as_deref()
+        && sender::wanted(
+            &settings::load(&s.dir),
+            a.imap.is_none(),
+            s.demo,
+            send_at,
+            now_ms(),
+        )
+    {
+        sender::put(&s.http, &a.email, draft_id, send_at)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("{e:#}, so it isn't scheduled. Check your connection and try again")
+            })?;
+    }
+    let id = db::add_scheduled(&a.db(), draft_id.as_deref(), send_at, &draft, &ui)?;
     let _ = app.emit(CHANGED, ());
     send_when_due(&app, account, send_at);
     Ok(id)
@@ -2873,9 +2887,34 @@ fn send_when_due<Rt: tauri::Runtime>(app: &AppHandle<Rt>, account: String, at: i
 }
 
 /// Takes a scheduled email back into the composer: its schedule is dropped and its files returned.
-#[tauri::command(async)]
-fn take_scheduled(s: tauri::State<State>, account: String, id: i64) -> R<serde_json::Value> {
+#[tauri::command]
+async fn take_scheduled(
+    s: tauri::State<'_, State>,
+    account: String,
+    id: i64,
+) -> R<serde_json::Value> {
+    unschedule_on_server(&s, &account, id).await?;
     Ok(db::take_scheduled(&mut s.account(&account)?.db(), id)?)
+}
+
+/// Cancels a scheduled email on the Send later server before Shift lets go of it, so a cancel can't leave the server
+/// sending it anyway.
+async fn unschedule_on_server(s: &State, account: &str, id: i64) -> anyhow::Result<()> {
+    let a = s.account(account)?;
+    if s.demo || a.imap.is_some() || !sender::enabled(&settings::load(&s.dir)) {
+        return Ok(());
+    }
+    let row = db::scheduled(&a.db(), None)?
+        .into_iter()
+        .find(|r| r.id == id);
+    let Some(draft_id) = row.and_then(|r| r.draft_id) else {
+        return Ok(());
+    };
+    sender::cancel(&s.http, &a.email, &draft_id)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!("{e:#}, so it may still send. Check your connection and try again")
+        })
 }
 
 #[tauri::command(async)]
@@ -2896,14 +2935,37 @@ fn scheduled(s: tauri::State<State>, accounts: Option<Vec<String>>) -> R<Vec<db:
 }
 
 /// New send time (milliseconds), or `None` to cancel the schedule and keep the draft.
-#[tauri::command(async)]
-fn reschedule(
+#[tauri::command]
+async fn reschedule(
     app: AppHandle,
-    s: tauri::State<State>,
+    s: tauri::State<'_, State>,
     account: String,
     id: i64,
     send_at: Option<i64>,
 ) -> R<()> {
+    match send_at {
+        None => unschedule_on_server(&s, &account, id).await?,
+        // Sooner than the server's minute (Send now): the Mac sends it, and the server's old job gets a 404.
+        Some(at) => {
+            let a = s.account(&account)?;
+            if sender::wanted(
+                &settings::load(&s.dir),
+                a.imap.is_none(),
+                s.demo,
+                at,
+                now_ms(),
+            ) {
+                let row = db::scheduled(&a.db(), None)?
+                    .into_iter()
+                    .find(|r| r.id == id);
+                if let Some(draft_id) = row.and_then(|r| r.draft_id) {
+                    sender::put(&s.http, &a.email, &draft_id, at).await.map_err(|e| {
+                        anyhow::anyhow!("{e:#}, so its time hasn't changed. Check your connection and try again")
+                    })?;
+                }
+            }
+        }
+    }
     db::reschedule(&s.account(&account)?.db(), id, send_at)?;
     let _ = app.emit(CHANGED, ());
     if let Some(at) = send_at {
@@ -2913,7 +2975,7 @@ fn reschedule(
 }
 
 /// Sends what's due. A draft deleted or sent elsewhere (404) is dropped; other failures retry on the next tick.
-// shortcut: only sends while Shift is running; a server-side sender would be needed to send with the Mac off.
+// shortcut: IMAP accounts (and Gmail with composer.sendLaterServer off) only send while Shift is running; the sender Worker would need SMTP to cover IMAP.
 async fn send_due<Rt: tauri::Runtime>(app: &AppHandle<Rt>, a: &Arc<Account>) -> anyhow::Result<()> {
     // Another sync is already sending; it reads the due rows again before letting go, so nothing is skipped.
     let Ok(_sending) = a.sending.try_lock() else {

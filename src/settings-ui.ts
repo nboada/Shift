@@ -758,6 +758,11 @@ const render: Record<string, () => string> = {
         toggle("composer.checkBeforeSend"),
         "Asks first when an email has no subject, or mentions an attachment that isn't there.",
       ) +
+        row(
+          "Send later with the Mac off",
+          toggle("composer.sendLaterServer"),
+          "Hands Gmail Send later emails to Shift's sender on Cloudflare too, so they go out on time while this Mac is off. It keeps your Google sign-in to do so.",
+        ) +
         (ctx.accounts().length > 1
           ? row(
               "Send new emails from",
