@@ -8,5 +8,5 @@
   "main": "src/worker.js",
   "workers_dev": true,
   "triggers": { "crons": ["* * * * *"] },
-  "d1_databases": [{ "binding": "DB", "database_name": "shift-sender", "database_id": "81b4ada1-4a2a-46a3-b128-9aab83c02c7d" }]
+  "d1_databases": [{ "binding": "DB", "database_name": "shift-sender", "database_id": "b2f49b54-86ec-4641-bcbd-51086c8904f2" }]
 }
