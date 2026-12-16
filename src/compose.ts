@@ -1,10 +1,18 @@
 import { Node } from "@tiptap/core";
-import type { Node as PMNode } from "@tiptap/pm/model";
+import { Fragment, type Mark, type Node as PMNode, type Schema, Slice } from "@tiptap/pm/model";
 import { Placeholder } from "@tiptap/extensions";
 import StarterKit from "@tiptap/starter-kit";
 
 const escapeHtml = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+
+/** Pasted plain text, a paragraph per line. ProseMirror's own parser drops the blank lines between paragraphs. */
+export function textToSlice(text: string, schema: Schema, marks: readonly Mark[] = []) {
+  // A copied line usually ends in a newline, which shouldn't start a new paragraph.
+  const lines = text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n");
+  const paragraphs = lines.map((l) => schema.nodes.paragraph.create(null, l ? schema.text(l, marks) : null));
+  return new Slice(Fragment.from(paragraphs), 1, 1);
+}
 
 /** Plain text as editor paragraphs, one per line. */
 export const textToHtml = (text: string) =>

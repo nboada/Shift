@@ -3,7 +3,7 @@ import { type Editor, getSchema } from "@tiptap/core";
 import { signatureBlock, swapSignature } from "./core/composer";
 import { accountSettings, settings } from "./settings";
 import { Node } from "@tiptap/pm/model";
-import { docToText, emailHtml, extensions, hasMessage, messageEnd, textToHtml } from "./compose";
+import { docToText, emailHtml, extensions, hasMessage, messageEnd, textToHtml, textToSlice } from "./compose";
 
 const schema = getSchema(extensions);
 const t = (text: string, marks?: unknown[]) => ({ type: "text", text, marks });
@@ -129,4 +129,12 @@ test("each account's HTML signature is its own block, so the editor redraws its 
     settings.composer.signatureMode = "text";
     settings.composer.signatureHtml = "";
   }
+});
+
+test("pasted plain text keeps its blank lines", () => {
+  const slice = textToSlice("Hi Sharon,\r\n\r\nThanks.\n\n\n- one\nCheers,", getSchema(extensions));
+  expect(slice.content.childCount).toBe(7);
+  expect(slice.content.child(1).textContent).toBe("");
+  expect(slice.content.child(5).textContent).toBe("- one");
+  expect(textToSlice("Thanks!\n", getSchema(extensions)).content.childCount).toBe(1);
 });

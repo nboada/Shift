@@ -892,7 +892,46 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
             MenuItem::with_id(app, OPEN_SETTINGS, "Settings…", true, Some("CmdOrCtrl+,"))?;
         app_menu.insert(&settings, 2)?;
     }
+    // Tauri's default Edit menu has no plain-text paste, so ⌘⇧V did nothing.
+    let edit = menu.items()?.into_iter().find_map(|m| {
+        m.as_submenu()
+            .filter(|s| s.text().is_ok_and(|t| t == "Edit"))
+            .cloned()
+    });
+    if let Some(edit) = edit {
+        let items = edit.items()?;
+        let paste = items.iter().position(|i| {
+            i.as_predefined_menuitem()
+                .is_some_and(|p| p.text().is_ok_and(|t| t == "Paste"))
+        });
+        let plain = MenuItem::with_id(
+            app,
+            PASTE_PLAIN,
+            "Paste and Match Style",
+            true,
+            Some("CmdOrCtrl+Shift+V"),
+        )?;
+        edit.insert(&plain, paste.map_or(items.len(), |i| i + 1))?;
+    }
     Ok(menu)
+}
+
+#[cfg(desktop)]
+const PASTE_PLAIN: &str = "paste-plain";
+
+/// Sends AppKit's `pasteAsPlainText:` to the focused view, as Paste and Match Style does in native apps.
+#[cfg(target_os = "macos")]
+fn paste_plain() {
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    let Some(class) = AnyClass::get(c"NSApplication") else {
+        return;
+    };
+    let none = std::ptr::null_mut::<AnyObject>();
+    unsafe {
+        let app: *mut AnyObject = objc2::msg_send![class, sharedApplication];
+        let _: Bool =
+            objc2::msg_send![app, sendAction: objc2::sel!(pasteAsPlainText:), to: none, from: none];
+    }
 }
 
 #[cfg(desktop)]
@@ -3512,6 +3551,9 @@ pub fn run() {
                 updates::check_now(app);
             } else if event.id() == OPEN_SETTINGS {
                 let _ = app.emit(OPEN_SETTINGS, ());
+            } else if event.id() == PASTE_PLAIN {
+                #[cfg(target_os = "macos")]
+                paste_plain();
             }
         });
     builder

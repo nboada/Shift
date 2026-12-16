@@ -3,7 +3,7 @@ import type { Node as PMNode } from "@tiptap/pm/model";
 import { Plugin, PluginKey, TextSelection } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import { Menu } from "@tauri-apps/api/menu";
-import { Quote, Signature, extensions, hasMessage } from "./compose";
+import { Quote, Signature, extensions, hasMessage, textToSlice } from "./compose";
 import { renderSignaturePreview } from "./settings-ui";
 
 /** Whether a reply's quoted message is folded behind its ••• button (true until the user opens it). */
@@ -140,7 +140,10 @@ export function createEditor(
         }),
       }),
     ],
-    editorProps: { attributes: { class: "compose-editor", "aria-label": "Message", spellcheck: "true" } },
+    editorProps: {
+      attributes: { class: "compose-editor", "aria-label": "Message", spellcheck: "true" },
+      clipboardTextParser: (text, $context) => textToSlice(text, $context.doc.type.schema, $context.marks()),
+    },
     onUpdate: () => {
       onChange();
       place();
