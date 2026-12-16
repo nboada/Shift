@@ -725,3 +725,6 @@
   .ob-phone .ob-step.in,
   .m-sheet[open], .m-sheet::backdrop, .m-compose[open], .m-list-sheet[open] .m-sheet-panel, .m-menu-layer, .m-menu, .m-menu-preview { animation: none; }
 }
+
+.m-search-status { overflow-wrap: anywhere; }
+.m-search-more { width: 100%; min-height: 44px; }

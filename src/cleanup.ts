@@ -161,12 +161,18 @@ function updateCounts(group: HTMLElement) {
 
 /** One `modify_many` (Gmail's batch call) per account; resolves with the emails whose account succeeded. */
 async function setInbox(list: { account: string; id: string }[], inInbox: boolean) {
-  const accounts = [...new Set(list.map((i) => i.account))];
+  const groups = new Map<string, string[]>();
+  for (const { account, id } of list) {
+    const ids = groups.get(account);
+    if (ids) ids.push(id);
+    else groups.set(account, [id]);
+  }
+  const accounts = [...groups.keys()];
   const results = await Promise.allSettled(
     accounts.map((account) =>
       invoke("modify_many", {
         account,
-        ids: list.filter((i) => i.account === account).map((i) => i.id),
+        ids: groups.get(account),
         add: inInbox ? ["INBOX"] : [],
         remove: inInbox ? [] : ["INBOX"],
         trash: false,
@@ -186,8 +192,8 @@ async function archive(group: HTMLElement) {
   button.disabled = true;
   // Only those Gmail archived leave the list and count toward "Archived N"; the rest stay ticked.
   const { done: archived, error } = await setInbox(list, false);
-  const left = new Set(archived.map((i) => `${i.account}:${i.id}`));
-  boxes.forEach((b) => left.has(`${b.dataset.account}:${b.dataset.id}`) && b.closest("li")!.remove());
+  const left = new Set(archived);
+  boxes.forEach((b, i) => left.has(list[i]) && b.closest("li")!.remove());
   if (error)
     ctx.toast(`Couldn't archive ${list.length - archived.length} of ${list.length}: ${error}`, { kind: "error" });
   button.disabled = false;

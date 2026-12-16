@@ -37,6 +37,7 @@ pub struct History {
     pub threads: Vec<String>,
     /// Conversations that got a new message (drafts aside), however it later reaches the cache.
     pub new_mail: Vec<String>,
+    pub arrivals: Vec<(String, String)>,
     /// The cursor to continue from.
     pub id: String,
 }
@@ -504,14 +505,24 @@ impl Gmail<'_> {
         if !page.is_empty() {
             query.push(("pageToken", page));
         }
-        let v: Value = self.get("/threads", &query).await?;
-        let ids = v["threads"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|t| t["id"].as_str().map(String::from))
-            .collect();
-        Ok((ids, v["nextPageToken"].as_str().map(String::from)))
+        #[derive(Deserialize)]
+        struct Hit {
+            id: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Page {
+            #[serde(default)]
+            threads: Vec<Hit>,
+            next_page_token: Option<String>,
+        }
+        let response: Page = self.get("/threads", &query).await?;
+        let next = response.next_page_token.filter(|token| !token.is_empty());
+        anyhow::ensure!(next.as_deref() != Some(page), "Gmail repeated a page token");
+        Ok((
+            response.threads.into_iter().map(|hit| hit.id).collect(),
+            next,
+        ))
     }
 
     /// How many unread threads a label has in Gmail, including ones not cached here.
@@ -571,6 +582,7 @@ impl Gmail<'_> {
             }
         };
         let (mut threads, mut new_mail) = (Vec::new(), Vec::new());
+        let mut arrivals = Vec::new();
         let mut page = String::new();
         loop {
             let mut query = vec![("startHistoryId", start)];
@@ -590,7 +602,11 @@ impl Gmail<'_> {
                         .as_array()
                         .is_some_and(|l| l.iter().any(|l| l == "DRAFT"));
                     if let Some(t) = m["threadId"].as_str().filter(|_| !draft) {
+                        push(&mut threads, t);
                         push(&mut new_mail, t);
+                        if let Some(id) = m["id"].as_str() {
+                            arrivals.push((id.to_owned(), t.to_owned()));
+                        }
                     }
                 }
             }
@@ -601,6 +617,7 @@ impl Gmail<'_> {
                     return Ok(History {
                         threads,
                         new_mail,
+                        arrivals,
                         id,
                     });
                 }
@@ -773,13 +790,13 @@ impl Gmail<'_> {
         Ok(())
     }
 
-    /// Creates (no id) or replaces a Gmail draft; returns its id.
+    /// Creates (no id) or replaces a Gmail draft; returns its id and conversation.
     pub async fn save_draft(
         &self,
         id: Option<&str>,
         raw: &[u8],
         thread_id: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<String>)> {
         let wrap = |m| serde_json::json!({ "message": m });
         let v = match id {
             Some(id) => {
@@ -797,7 +814,10 @@ impl Gmail<'_> {
                     .await?
             }
         };
-        Ok(v["id"].as_str().unwrap_or_default().to_string())
+        Ok((
+            v["id"].as_str().unwrap_or_default().to_string(),
+            v["message"]["threadId"].as_str().map(str::to_string),
+        ))
     }
 
     /// Sends a draft with its latest content; Gmail removes it from Drafts.
@@ -842,6 +862,35 @@ impl Gmail<'_> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn search_token_reaches_the_fifty_first_hit_and_rejects_incomplete_pages() {
+        tauri::async_runtime::block_on(async {
+            let _fake = crate::fake_gmail::start(|req, _| {
+                let body = if req.path.contains("pageToken=older") {
+                    serde_json::json!({"threads":[{"id":"51"}]})
+                } else if req.path.contains("pageToken=broken") {
+                    serde_json::json!({"threads":[{"id":"1"},{}]})
+                } else {
+                    let hits: Vec<_> = (1..=50)
+                        .map(|i| serde_json::json!({"id": i.to_string()}))
+                        .collect();
+                    serde_json::json!({"threads":hits,"nextPageToken":"older"})
+                };
+                (200, body.to_string())
+            });
+            let http = reqwest::Client::new();
+            let g = Gmail {
+                http: &http,
+                token: "t",
+            };
+            let (ids, next) = g.thread_page("hello", None, "").await.unwrap();
+            assert_eq!(ids.len(), 50);
+            let page = g.thread_page("hello", None, &next.unwrap()).await.unwrap();
+            assert_eq!(page, (vec!["51".to_string()], None));
+            assert!(g.thread_page("hello", None, "broken").await.is_err());
+        });
+    }
 
     #[test]
     fn transient_errors_are_network_quota_and_outages() {

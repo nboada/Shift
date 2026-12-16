@@ -550,7 +550,8 @@ export function wireReader(
     const b = (e.target as Element).closest<HTMLButtonElement>("[data-rsvp]");
     if (!b || b.getAttribute("aria-pressed") === "true") return;
     const m = mail.messages[Number(b.dataset.msg)];
-    const account = mail.threads.find((t) => t.id === mail.selected)?.account ?? mail.defaultAccount();
+    const account = mail.byKey(mail.selected)?.account;
+    if (!account) return;
     const group = [...b.parentElement!.querySelectorAll<HTMLButtonElement>("[data-rsvp]")];
     const before = group.find((x) => x.getAttribute("aria-pressed") === "true");
     const press = (on: HTMLButtonElement | undefined) =>

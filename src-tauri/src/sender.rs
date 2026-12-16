@@ -23,42 +23,65 @@ async fn call(
     method: reqwest::Method,
     path: &str,
     body: Value,
-) -> Result<()> {
+) -> Result<reqwest::Response> {
     let r = http
         .request(method, format!("{URL}{path}"))
         .json(&body)
         .send()
         .await
         .context("Couldn't reach the Send later server")?;
+    if r.status() == reqwest::StatusCode::CONFLICT {
+        bail!(
+            "Already sending or no longer scheduled on the server. Check Sent before trying again"
+        );
+    }
     if !r.status().is_success() {
         bail!("The Send later server refused it ({})", r.status());
     }
-    Ok(())
+    Ok(r)
 }
 
-pub async fn put(http: &reqwest::Client, email: &str, draft_id: &str, send_at: i64) -> Result<()> {
+pub async fn put(
+    http: &reqwest::Client,
+    email: &str,
+    draft_id: &str,
+    send_at: i64,
+    existing: bool,
+) -> Result<()> {
     let token = crate::auth::password(email)?;
     let body =
         json!({ "account": email, "draftId": draft_id, "sendAt": send_at, "refreshToken": token });
-    call(http, reqwest::Method::PUT, "/jobs", body).await
+    let method = if existing {
+        reqwest::Method::PATCH
+    } else {
+        reqwest::Method::PUT
+    };
+    call(http, method, "/jobs", body).await?;
+    Ok(())
 }
 
 pub async fn cancel(http: &reqwest::Client, email: &str, draft_id: &str) -> Result<()> {
     let token = crate::auth::password(email)?;
     let body = json!({ "account": email, "draftId": draft_id, "refreshToken": token });
-    call(http, reqwest::Method::DELETE, "/jobs", body).await
+    call(http, reqwest::Method::DELETE, "/jobs", body).await?;
+    Ok(())
 }
 
-/// Drops the account's token and jobs from the server on sign-out. Best effort: revoking the token ends its access
-/// anyway.
-pub async fn forget(http: &reqwest::Client, email: &str) {
-    let Ok(token) = crate::auth::password(email) else {
-        return;
-    };
-    let body = json!({ "account": email, "refreshToken": token });
-    if let Err(e) = call(http, reqwest::Method::DELETE, "/accounts", body).await {
-        eprintln!("couldn't remove {email} from the Send later server: {e}");
+/// Drops the account's token and jobs from the server, returning the draft ids of the jobs it confirms it removed.
+/// One being sent right now isn't among them.
+pub async fn forget(http: &reqwest::Client, email: &str) -> Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct Forgotten {
+        removed: Vec<String>,
     }
+    let token = crate::auth::password(email)?;
+    let body = json!({ "account": email, "refreshToken": token });
+    let r = call(http, reqwest::Method::DELETE, "/accounts", body).await?;
+    let forgotten: Forgotten = r
+        .json()
+        .await
+        .context("The Send later server didn't say what it removed")?;
+    Ok(forgotten.removed)
 }
 
 #[cfg(test)]

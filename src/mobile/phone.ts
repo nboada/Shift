@@ -79,7 +79,7 @@ type Notified = { account?: string; thread?: string };
 export function mountPhone(mail: MailCore) {
   const host = createComposeSheet(mail, {
     discarded: (id) => {
-      const t = mail.mailbox === "DRAFT" ? mail.threads.find((x) => x.id === id) : undefined;
+      const t = mail.inMailbox("DRAFT") ? mail.byKey(id) : undefined;
       if (t) removeAll([t]);
     },
   });
@@ -192,7 +192,7 @@ export function mountPhone(mail: MailCore) {
           return setEditing(!editing);
         case "select-all":
           if (picked.size === mail.threads.length) picked.clear();
-          else mail.threads.forEach((t) => picked.add(t.id));
+          else mail.threads.forEach((t) => picked.add(mail.rowKey(t)));
           return syncEdit();
         case "empty":
           return void emptyBox();
@@ -219,9 +219,9 @@ export function mountPhone(mail: MailCore) {
     const chips = labelChips(t, mail.accountLabels.get(t.account) ?? []);
     const said = `${t.unread ? "Unread. " : ""}${t.starred ? "Pinned. " : ""}${name}. ${subject}. ${shortDate(t.date)}`;
     const label = multi() ? `${said}. ${accountName(t.account)}` : said;
-    const on = picked.has(t.id);
+    const on = picked.has(mail.rowKey(t));
     const role = editing && !searchView ? `role="checkbox" aria-checked="${on}"` : `role="button"`;
-    return `<li class="m-row${t.unread ? " unread" : ""}${on ? " picked" : ""}" data-id="${esc(t.id)}">
+    return `<li class="m-row${t.unread ? " unread" : ""}${on ? " picked" : ""}" data-id="${esc(mail.rowKey(t))}">
       <div class="m-swipe" aria-hidden="true"><i></i><span></span></div>
       <div class="m-row-body" ${role} tabindex="0" aria-label="${esc(label)}">
         <span class="m-check" aria-hidden="true">${icon("check")}</span>
@@ -238,7 +238,8 @@ export function mountPhone(mail: MailCore) {
   }
 
   function emptyState() {
-    if (mail.search) return ["magnifying-glass", `No results for “${mail.search}”`, "Try other words, or a sender's name."];
+    if (mail.search)
+      return ["magnifying-glass", `No results for “${mail.search}”`, "Try other words, or a sender's name."];
     const name = boxName(mail.mailbox);
     const why: Record<string, [string, string]> = {
       INBOX: ["Inbox zero", "New mail shows up here."],
@@ -248,7 +249,10 @@ export function mountPhone(mail: MailCore) {
       SPAM: ["No spam", "Mail that looks like spam lands here."],
       STARRED: ["Nothing pinned", "Pin a conversation to keep it here."],
     };
-    const [title, text] = why[mail.mailbox ?? ""] ?? [`No mail in ${name}`, "Conversations with this label show up here."];
+    const [title, text] = why[mail.mailbox ?? ""] ?? [
+      `No mail in ${name}`,
+      "Conversations with this label show up here.",
+    ];
     return [SYSTEM.find(([s]) => s === mail.mailbox)?.[2] ?? "tag", title, text];
   }
 
@@ -290,8 +294,7 @@ export function mountPhone(mail: MailCore) {
     let last = "";
     ul.innerHTML = visible
       .map((t) => {
-        const group =
-          mail.mailbox === "SCHEDULED" ? "" : mail.pinnedFirst() && t.starred ? "Pinned" : dateGroup(t.date);
+        const group = mail.inMailbox("SCHEDULED") ? "" : mail.pinnedFirst() && t.starred ? "Pinned" : dateGroup(t.date);
         const h = group && group !== last ? head(group, group === "Pinned" ? "push-pin" : "") : "";
         last = group;
         return h + rowHtml(t);
@@ -311,10 +314,10 @@ export function mountPhone(mail: MailCore) {
     if (!list) return;
     const el = list.el;
     const edit = el.querySelector<HTMLButtonElement>("[data-act=edit]")!;
-    edit.hidden = mail.mailbox === "SCHEDULED";
+    edit.hidden = mail.inMailbox("SCHEDULED");
     edit.disabled = !editing && !mail.threads.length;
     const banner = el.querySelector<HTMLElement>(".m-banner")!;
-    const box = mail.mailbox === "TRASH" || mail.mailbox === "SPAM" ? boxName(mail.mailbox) : null;
+    const box = mail.inMailbox("TRASH") || mail.inMailbox("SPAM") ? boxName(mail.mailbox) : null;
     banner.hidden = !box || !mail.threads.length || !!mail.search;
     if (box) {
       banner.querySelector("span")!.textContent =
@@ -354,7 +357,7 @@ export function mountPhone(mail: MailCore) {
     ul.addEventListener("pointerdown", (e) => {
       if (e.pointerType === "mouse" || e.clientX < 24 || touching) return;
       const li = (e.target as Element).closest<HTMLElement>(".m-row");
-      if (!li || mail.mailbox === "SCHEDULED" || (editing && page === list)) return;
+      if (!li || mail.inMailbox("SCHEDULED") || (editing && page === list)) return;
       const body = li.querySelector<HTMLElement>(".m-row-body")!;
       const strip = li.querySelector<HTMLElement>(".m-swipe")!;
       const at = Math.max(SWIPE_MIN, li.clientWidth * SWIPE_AT);
@@ -370,7 +373,7 @@ export function mountPhone(mail: MailCore) {
         letGo();
         suppressTap = true;
         setTimeout(() => (suppressTap = false), 600);
-        const t = mail.threads.find((x) => x.id === li.dataset.id);
+        const t = mail.byKey(li.dataset.id);
         if (!t) return;
         haptic("medium");
         rowMenu(t, li);
@@ -409,9 +412,9 @@ export function mountPhone(mail: MailCore) {
         suppressTap = true;
         setTimeout(() => (suppressTap = false), 400);
         const action = dx < 0 ? settings.swipes.left : settings.swipes.right;
-        const t = mail.threads.find((x) => x.id === li.dataset.id);
+        const t = mail.byKey(li.dataset.id);
         const go = t && armed;
-        const asks = action === "trash" && (settings.general.confirmDelete || mail.mailbox === "TRASH");
+        const asks = action === "trash" && (settings.general.confirmDelete || mail.inMailbox("TRASH"));
         const away = go && ["archive", "trash", "spam"].includes(action) && !asks;
         const to = away ? Math.sign(dx) * li.clientWidth : 0;
         const anim = body.animate([{ transform: `translateX(${dx}px)` }, { transform: `translateX(${to}px)` }], {
@@ -494,8 +497,7 @@ export function mountPhone(mail: MailCore) {
   }
 
   function swipeIcon(action: Exclude<SwipeAction, "none">, li: HTMLElement) {
-    if (action === "unread" && mail.threads.find((x) => x.id === li.dataset.id)?.unread)
-      return iconClass("envelope-simple-open");
+    if (action === "unread" && mail.byKey(li.dataset.id)?.unread) return iconClass("envelope-simple-open");
     return iconClass(SWIPES[action][1]);
   }
 
@@ -507,10 +509,10 @@ export function mountPhone(mail: MailCore) {
   }
 
   async function openRow(id: string) {
-    if (mail.mailbox === "SCHEDULED" && !mail.search) return host.editScheduled(id);
+    if (mail.inMailbox("SCHEDULED")) return host.editScheduled(id);
     if (searchView && mail.search) rememberSearch(mail.search);
-    const t = mail.threads.find((x) => x.id === id);
-    if ((mail.mailbox === "DRAFT" || t?.labels.split(" ").includes("DRAFT")) && (await host.openDraft(id))) return;
+    const t = mail.byKey(id);
+    if ((mail.inMailbox("DRAFT") || t?.labels.split(" ").includes("DRAFT")) && (await host.openDraft(id))) return;
     openConversation(id);
   }
 
@@ -533,7 +535,10 @@ export function mountPhone(mail: MailCore) {
   function syncEdit() {
     if (!list) return;
     const el = list.el;
-    for (const id of picked) if (!mail.threads.some((t) => t.id === id)) picked.delete(id);
+    if (picked.size) {
+      const visible = new Set(mail.threads.map(mail.rowKey));
+      for (const id of picked) if (!visible.has(id)) picked.delete(id);
+    }
     const all = el.querySelector<HTMLElement>("[data-act=select-all]")!;
     all.hidden = !editing;
     el.querySelector<HTMLElement>(".m-back")!.classList.toggle("m-gone", editing);
@@ -542,11 +547,13 @@ export function mountPhone(mail: MailCore) {
     const none = !picked.size;
     el.querySelectorAll<HTMLButtonElement>("[data-edit]").forEach((b) => (b.disabled = none));
     const ts = pickedThreads();
-    el.querySelector<HTMLButtonElement>("[data-edit=archive]")!.disabled = !ts.some((t) => labelsOf(t).includes("INBOX"));
+    el.querySelector<HTMLButtonElement>("[data-edit=archive]")!.disabled = !ts.some((t) =>
+      labelsOf(t).includes("INBOX"),
+    );
     renderList();
   }
 
-  const pickedThreads = () => mail.threads.filter((t) => picked.has(t.id));
+  const pickedThreads = () => mail.threads.filter((t) => picked.has(mail.rowKey(t)));
 
   function editAction(action: string) {
     const ts = pickedThreads();
@@ -569,13 +576,13 @@ export function mountPhone(mail: MailCore) {
   /** Takes threads off the list; if the open one goes, shows the next (or goes back when there's none). */
   function removeAll(ts: Thread[]) {
     if (!ts.length) return;
-    const gone = new Set(ts.map((t) => t.id));
-    const i = mail.threads.findIndex((x) => x.id === convo?.id);
-    mail.threads = mail.threads.filter((x) => !gone.has(x.id));
+    const gone = new Set(ts.map(mail.rowKey));
+    const i = mail.threads.findIndex((x) => mail.rowKey(x) === convo?.id);
+    mail.threads = mail.threads.filter((x) => !gone.has(mail.rowKey(x)));
     gone.forEach((id) => picked.delete(id));
     if (convo && gone.has(convo.id)) {
       const next = mail.threads[Math.min(i, mail.threads.length - 1)];
-      if (next) showConversation(next.id);
+      if (next) showConversation(mail.rowKey(next));
       else void stack.pop();
     }
     renderList();
@@ -611,10 +618,13 @@ export function mountPhone(mail: MailCore) {
     const many = n > 1 ? ` ${emails(n)}` : "";
     switch (action) {
       case "archive":
-        change(changesFor(ts, [], ["INBOX"]).filter((c) => c.remove.length), n > 1 ? `Archived${many}` : "Archived");
+        change(
+          changesFor(ts, [], ["INBOX"]).filter((c) => c.remove.length),
+          n > 1 ? `Archived${many}` : "Archived",
+        );
         return true;
       case "trash": {
-        if (mail.mailbox === "TRASH" && !mail.search) {
+        if (mail.inMailbox("TRASH")) {
           const yes = await confirmSheet({
             title: n > 1 ? `Delete${many} forever?` : "Delete forever?",
             message: `${n > 1 ? "They're" : "It's"} deleted ${inMail()} too. This can't be undone.`,
@@ -629,8 +639,7 @@ export function mountPhone(mail: MailCore) {
         if (settings.general.confirmDelete) {
           const yes = await confirmSheet({
             title: n > 1 ? `Delete${many}?` : "Delete this email?",
-            message:
-              n > 1 ? "They'll move to Trash." : `“${ts[0].subject || "(no subject)"}” will move to Trash.`,
+            message: n > 1 ? "They'll move to Trash." : `“${ts[0].subject || "(no subject)"}” will move to Trash.`,
             confirm: "Delete",
           });
           if (!yes) return false;
@@ -740,7 +749,7 @@ export function mountPhone(mail: MailCore) {
       ],
       pick: (name) => {
         const { changes } = labelToggle(ts, labelIn(name));
-            void mail.applyChanges(changes);
+        void mail.applyChanges(changes);
         changed = true;
         renderList();
         syncConvoTools();
@@ -787,7 +796,7 @@ export function mountPhone(mail: MailCore) {
   async function replyFromList(t: Thread, kind: ReplyKind) {
     try {
       const messages = await mail.loadMessages(t.account, t.id);
-      mail.selected = t.id;
+      mail.selected = mail.rowKey(t);
       mail.messages = messages;
       await host.reply(kind, messages.findLast((m) => !m.draft) ?? messages.at(-1));
     } catch (e) {
@@ -800,8 +809,8 @@ export function mountPhone(mail: MailCore) {
   /** The long-press menu of a row. */
   function rowMenu(t: Thread, row: HTMLElement) {
     const has = labelsOf(t);
-    const draft = mail.mailbox === "DRAFT";
-    const inTrash = has.includes("TRASH");
+    const draft = mail.inMailbox("DRAFT");
+    const inTrash = mail.inMailbox("TRASH");
     const inSpam = has.includes("SPAM");
     const one = [t];
     const run = (action: string) => () => void act(action, one);
@@ -840,7 +849,6 @@ export function mountPhone(mail: MailCore) {
   let recent = loadRecent();
   let senders: string[] = [];
   let searchSeq = 0;
-  let searching = false;
   let localTimer = 0;
   let remoteTimer = 0;
 
@@ -892,6 +900,8 @@ export function mountPhone(mail: MailCore) {
     });
     page.bar.querySelector("[data-act=cancel]")!.addEventListener("click", () => void closeSearch());
     page.content.addEventListener("click", (e) => {
+      if ((e.target as Element).closest(".m-search-more"))
+        return void mail.moreMatches().catch((err) => toast(`Some results may be missing: ${err}`));
       const b = (e.target as Element).closest<HTMLElement>("[data-query], [data-clear-recent]");
       if (!b) return;
       if (b.dataset.clearRecent !== undefined) {
@@ -914,7 +924,7 @@ export function mountPhone(mail: MailCore) {
       clearTimeout(remoteTimer);
       senders = [];
       // Back to the mailbox as it was; its rows weren't redrawn meanwhile, so the scroll position is still there.
-      mail.search = null;
+      mail.beginSearch(null);
       mail.refresh();
     };
     renderResults();
@@ -937,51 +947,32 @@ export function mountPhone(mail: MailCore) {
     clearTimeout(localTimer);
     clearTimeout(remoteTimer);
     const n = ++searchSeq;
-    if (!q) {
-      senders = [];
-      searching = false;
-      mail.showResults("", []);
-      mail.search = null;
-      return renderResults();
-    }
-    localTimer = window.setTimeout(() => void searchLocal(q, n), LOCAL_AFTER);
+    senders = [];
+    mail.beginSearch(q || null);
+    if (!q) return renderResults();
+    localTimer = window.setTimeout(async () => {
+      if (n !== searchSeq || mail.search !== q) return;
+      void mail.previewSearch(q);
+      if (q.includes("from:")) return;
+      const found = await invoke<string[]>("suggest_senders", { query: q, accounts: mail.scope }).catch(() => []);
+      if (n !== searchSeq || mail.search !== q) return;
+      senders = found.slice(0, 3);
+      renderResults();
+    }, LOCAL_AFTER);
     remoteTimer = window.setTimeout(() => void runSearch(q, false, n), REMOTE_AFTER);
   }
 
-  async function searchLocal(q: string, n: number) {
-    const [rows, found] = await Promise.all([
-      invoke<Thread[]>("search_local", { query: q, accounts: mail.scope }).catch(() => [] as Thread[]),
-      q.includes("from:")
-        ? Promise.resolve([] as string[])
-        : invoke<string[]>("suggest_senders", { query: q, accounts: mail.scope }).catch(() => [] as string[]),
-    ]);
-    if (n !== searchSeq || !searchView) return false;
-    senders = found.slice(0, 3);
-    mail.showResults(q, rows);
-    return true;
-  }
-
-  /** Gmail search in every account in view, through the core, which merges each account's results as they come. */
   async function runSearch(q: string, now: boolean, n = ++searchSeq) {
     if (now) {
       clearTimeout(localTimer);
       clearTimeout(remoteTimer);
       senders = [];
-      if (!(await searchLocal(q, n))) return;
     }
-    if (n !== searchSeq || !searchView) return;
-    searching = true;
-    renderResults();
+    if (n !== searchSeq || !searchView || (!now && mail.search !== q)) return;
     try {
-      mail.search = q;
-      await mail.loadThreads();
+      await mail.submitSearch(q);
     } catch (e) {
       if (n === searchSeq) toast(`Some results may be missing: ${e}`);
-    } finally {
-      if (n === searchSeq) {
-        searching = false;
-        renderResults();
-      }
     }
   }
 
@@ -1015,18 +1006,16 @@ export function mountPhone(mail: MailCore) {
           .join("")}</div>`
       : "";
     const shown = mail.search === q ? mail.threads : [];
-    const where = multi() && !mail.scope ? " in all accounts" : "";
-    view.status.textContent = searching
-      ? `Searching ${inMail() === "in Gmail" ? "Gmail" : "your mail"}${where}…`
-      : shown.length
-        ? `${shown.length === 100 ? "100+" : shown.length} ${shown.length === 1 ? "result" : "results"}${where}`
-        : "";
-    if (!shown.length && !searching && mail.search === q) {
+    const { details, action, busy, incomplete } = mail.searchStatus();
+    view.status.textContent = !shown.length && incomplete && !busy ? `No matches shown yet · ${details}` : details;
+    if (!shown.length && !busy && !incomplete && mail.search === q) {
       const [glyph, title, text] = emptyState();
       view.ul.innerHTML = `<li class="m-empty">${icon(glyph)}<strong>${esc(title)}</strong><span>${esc(text)}</span></li>`;
       return;
     }
-    view.ul.innerHTML = shown.map(rowHtml).join("");
+    view.ul.innerHTML =
+      shown.map(rowHtml).join("") +
+      (action ? `<li><button type="button" class="m-text m-search-more">${esc(action)}</button></li>` : "");
   }
 
   // ---- Conversation
@@ -1040,9 +1029,9 @@ export function mountPhone(mail: MailCore) {
       barButton("prev", "caret-up", "Previous conversation") + barButton("next", "caret-down", "Next conversation");
     page.end.addEventListener("click", (e) => {
       const b = (e.target as Element).closest<HTMLElement>("[data-act]");
-      const i = mail.threads.findIndex((t) => t.id === convo?.id);
+      const i = mail.threads.findIndex((t) => mail.rowKey(t) === convo?.id);
       const next = mail.threads[i + (b?.dataset.act === "next" ? 1 : -1)];
-      if (b && next) showConversation(next.id);
+      if (b && next) showConversation(mail.rowKey(next));
     });
     page.el.insertAdjacentHTML(
       "beforeend",
@@ -1052,7 +1041,7 @@ export function mountPhone(mail: MailCore) {
     );
     page.el.querySelector(".m-convo-tools")!.addEventListener("click", (e) => {
       const action = (e.target as Element).closest<HTMLElement>("[data-act]")?.dataset.act;
-      const t = mail.threads.find((x) => x.id === convo?.id);
+      const t = mail.byKey(convo?.id);
       if (!action || !t) return;
       if (action === "move") return moveSheet([t]);
       if (action === "more") return moreSheet(t);
@@ -1088,7 +1077,8 @@ export function mountPhone(mail: MailCore) {
       { label: "Label…", icon: "tag", run: () => labelSheet([t]) },
     ];
     if (has.includes("SPAM")) items.push({ label: "Not Spam", icon: "tray", run: run("spam") });
-    else if (has.includes("TRASH")) items.push({ label: "Move to Inbox", icon: "tray", run: () => moveTo([t], "INBOX") });
+    else if (has.includes("TRASH"))
+      items.push({ label: "Move to Inbox", icon: "tray", run: () => moveTo([t], "INBOX") });
     else items.push({ label: "Report Spam", icon: "warning-octagon", run: run("spam") });
     actionSheet("", items);
   }
@@ -1098,7 +1088,7 @@ export function mountPhone(mail: MailCore) {
     if (!convo) return;
     const { page } = convo;
     convo.id = id;
-    const t = mail.threads.find((x) => x.id === id);
+    const t = mail.byKey(id);
     page.setTitle(t?.subject || "(no subject)");
     page.content.innerHTML = "";
     page.scroller.scrollTop = 0;
@@ -1124,14 +1114,14 @@ export function mountPhone(mail: MailCore) {
 
   function syncConvoTools() {
     if (!convo) return;
-    const t = mail.threads.find((x) => x.id === convo!.id);
+    const t = mail.byKey(convo.id);
     const tools = convo.page.el;
-    const i = mail.threads.findIndex((x) => x.id === convo!.id);
+    const i = mail.threads.findIndex((x) => mail.rowKey(x) === convo!.id);
     tools.querySelector<HTMLButtonElement>("[data-act=prev]")!.disabled = i <= 0;
     tools.querySelector<HTMLButtonElement>("[data-act=next]")!.disabled = i < 0 || i >= mail.threads.length - 1;
     tools.querySelector<HTMLElement>("[data-act=archive]")!.hidden = !t?.labels.split(" ").includes("INBOX");
     const trash = tools.querySelector<HTMLElement>("[data-act=trash]")!;
-    trash.setAttribute("aria-label", t && labelsOf(t).includes("TRASH") ? "Delete forever" : "Delete");
+    trash.setAttribute("aria-label", mail.inMailbox("TRASH") ? "Delete forever" : "Delete");
     const chips = convo.page.content.querySelector(".m-chips");
     if (chips && t) chips.innerHTML = labelChips(t, mail.accountLabels.get(t.account) ?? []).join("");
   }
@@ -1159,8 +1149,8 @@ export function mountPhone(mail: MailCore) {
       case "searching":
         return renderResults();
       case "refreshed": {
-        const open = mail.threads.find((t) => t.id === convo?.id);
-        if (open && open.count !== mail.messages.length) showConversation(open.id);
+        const open = mail.byKey(convo?.id);
+        if (open && open.count !== mail.messages.length) showConversation(mail.rowKey(open));
       }
     }
   });
@@ -1189,7 +1179,10 @@ export function mountPhone(mail: MailCore) {
     renderBoxes();
     openBox("INBOX", false);
     await mail.loadThreads();
-    if (p.thread && mail.threads.some((t) => t.id === p.thread)) openConversation(p.thread);
+    if (p.account && p.thread) {
+      const key = mail.rowKey({ account: p.account, id: p.thread });
+      if (mail.byKey(key)) openConversation(key);
+    }
   }
 
   return { reset, openFromNotification };

@@ -3,6 +3,7 @@ import type { OutFile } from "../attachments";
 import { settings } from "../settings";
 import { type ComposeState, type ComposeView, createComposer, messageText, sendWarning } from "./composer";
 import type { Fields, MailCore, Message, Scheduled } from "./mail";
+import type { Recovery, RecoveryStore } from "./recovery";
 
 const ME = "ana@example.com";
 const WORK = "ops@example.org";
@@ -41,7 +42,7 @@ function fakeBackend() {
     save_draft: ({ draft, draftId }) => {
       const id = draftId ?? `d${nextDraft++}`;
       drafts.set(id, draft);
-      return id;
+      return [id, draft.thread_id ?? `thread-${id}`];
     },
     delete_draft: ({ draftId }) => void drafts.delete(draftId),
     send: () => null,
@@ -56,6 +57,7 @@ function fakeBackend() {
       else scheduled.get(id)!.sendAt = sendAt;
     },
     attachment_data: ({ idx }) => `data${idx}`,
+    scheduled: () => [],
     thread: ({ id }) => threads.get(id) ?? [],
     find_draft: ({ thread }) => found.get(thread) ?? null,
     ai_draft_reply: () => "A draft",
@@ -64,14 +66,24 @@ function fakeBackend() {
       return [];
     },
   };
-  const invoke = async <T,>(cmd: string, args: Record<string, unknown> = {}): Promise<T> => {
+  const invoke = async <T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> => {
     calls.push({ cmd, args: structuredClone(args) });
     const wait = delays.get(cmd);
     if (wait) await new Promise((r) => setTimeout(r, wait));
     if (failing.has(cmd)) throw `${cmd} failed`;
     return commands[cmd](args) as T;
   };
-  return { invoke, calls, failing, delays, drafts, scheduled, threads, found, of: (cmd: string) => calls.filter((c) => c.cmd === cmd) };
+  return {
+    invoke,
+    calls,
+    failing,
+    delays,
+    drafts,
+    scheduled,
+    threads,
+    found,
+    of: (cmd: string) => calls.filter((c) => c.cmd === cmd),
+  };
 }
 
 /** A composer on screen: what's typed lives here, and toasts are recorded with their actions. */
@@ -89,7 +101,12 @@ function fakeView() {
       open = true;
     },
     hide: () => void (open = false),
-    read: () => ({ fields: { ...typed }, text: typed.body ?? "", html: typed.body ?? "", written: (typed.body ?? "").replace(/<[^>]*>/g, "").trim().length }),
+    read: () => ({
+      fields: { ...typed },
+      text: typed.body ?? "",
+      html: typed.body ?? "",
+      written: (typed.body ?? "").replace(/<[^>]*>/g, "").trim().length,
+    }),
     status: () => {},
     error: (text) => void (text && errors.push(text)),
     files: () => {},
@@ -115,6 +132,8 @@ function fakeView() {
   };
 }
 
+const rowKey = (id: string, account = ME) => JSON.stringify([account, id]);
+
 function fakeMail(over: Partial<MailCore> = {}) {
   return {
     accounts: [ME, WORK],
@@ -122,7 +141,12 @@ function fakeMail(over: Partial<MailCore> = {}) {
     selected: null,
     messages: [],
     mailbox: "INBOX",
+    rowKey: (t: { account: string; id: string }) => JSON.stringify([t.account, t.id]),
+    byKey(this: MailCore, key: string | null) {
+      return this.threads.find((t) => this.rowKey(t) === key);
+    },
     scheduledRows: new Map<string, Scheduled>(),
+    onAccountRemoved: () => {},
     defaultAccount: () => ME,
     loadMessages: async () => over.messages ?? [],
     refresh: () => {},
@@ -300,7 +324,7 @@ test("Send later refuses a time in the past", async () => {
 
 test("reply all answers the sender, keeps Cc and leaves out your own addresses", async () => {
   const last = message();
-  const { ui, compose } = setup(fakeMail({ selected: "t1", messages: [last] }));
+  const { ui, compose } = setup(fakeMail({ selected: rowKey("t1"), messages: [last] }));
   await compose.reply("all");
   const { fields, state } = ui.shown[0];
   expect(fields.to).toBe("Ben Ito <ben@example.net>");
@@ -316,20 +340,20 @@ test("reply all answers the sender, keeps Cc and leaves out your own addresses",
 
 test("a reply to your own email goes to its recipients again", async () => {
   const mine = message({ sender: `Ana <${ME}>`, recipients: "Ben Ito <ben@example.net>", cc: "" });
-  const { ui, compose } = setup(fakeMail({ selected: "t1", messages: [mine] }));
+  const { ui, compose } = setup(fakeMail({ selected: rowKey("t1"), messages: [mine] }));
   await compose.reply("reply");
   expect(ui.shown[0].fields.to).toBe("Ben Ito <ben@example.net>");
 });
 
 test("a reply goes from the conversation's account", async () => {
   const thread = { id: "t1", account: WORK } as never;
-  const { ui, compose } = setup(fakeMail({ selected: "t1", messages: [message()], threads: [thread] }));
+  const { ui, compose } = setup(fakeMail({ selected: rowKey("t1", WORK), messages: [message()], threads: [thread] }));
   await compose.reply("reply");
   expect(ui.shown[0].state.account).toBe(WORK);
 });
 
 test("a reply sent from another account keeps its In-Reply-To but not the other mailbox's thread id", async () => {
-  const { backend, ui, compose } = setup(fakeMail({ selected: "t1", messages: [message()] }));
+  const { backend, ui, compose } = setup(fakeMail({ selected: rowKey("t1"), messages: [message()] }));
   await compose.reply("reply");
   ui.type({ body: "From work" });
   compose.touch();
@@ -351,7 +375,7 @@ test("a forward carries the original's attachments, and Send waits for them", as
       { idx: 1, filename: "map.png", mime: "image/png", size: 2000, content_id: null },
     ],
   });
-  const { backend, ui, compose } = setup(fakeMail({ selected: "t1", messages: [last] }));
+  const { backend, ui, compose } = setup(fakeMail({ selected: rowKey("t1"), messages: [last] }));
   backend.delays.set("attachment_data", 10);
   const forwarding = compose.reply("forward");
   await flush();
@@ -371,7 +395,7 @@ test("Discard while a closing forward still waits on its files discards it", asy
   const last = message({
     attachments: [{ idx: 0, filename: "menu.pdf", mime: "application/pdf", size: 1000, content_id: null }],
   });
-  const { backend, ui, compose } = setup(fakeMail({ selected: "t1", messages: [last] }));
+  const { backend, ui, compose } = setup(fakeMail({ selected: rowKey("t1"), messages: [last] }));
   backend.delays.set("attachment_data", 20);
   const forwarding = compose.reply("forward");
   await flush();
@@ -466,7 +490,7 @@ test("a short new email closes without a draft, unless it has recipients", async
 });
 
 test("a reply's own recipients and subject don't make it a draft; what's written does", async () => {
-  const { backend, ui, compose } = setup(fakeMail({ selected: "t1", messages: [message()] }));
+  const { backend, ui, compose } = setup(fakeMail({ selected: rowKey("t1"), messages: [message()] }));
   await compose.reply("reply");
   expect(ui.shown[0].fields.to).toBeTruthy();
   ui.type({ body: "ok" });
@@ -512,7 +536,7 @@ test("a reopened draft waits for its Gmail draft id before saving, and picks up 
   backend.delays.set("find_draft", 30);
   let bcc = "";
   expect(
-    await compose.openDraft("t9", (b) => {
+    await compose.openDraft(rowKey("t9"), (b) => {
       bcc = b;
       ui.type({ bcc: b });
     }),
@@ -530,7 +554,7 @@ test("a thread's only draft keeps its Gmail draft id after the message id change
   const { backend, ui, compose } = setup(fakeMail({ threads: [{ id: "t9", account: ME } as never] }));
   backend.threads.set("t9", [message({ id: "stale", draft: true, sender: ME, recipients: "ben@example.net" })]);
   backend.found.set("t9", ["r-42", "fresh", ""]);
-  await compose.openDraft("t9", () => {});
+  await compose.openDraft(rowKey("t9"), () => {});
   ui.type({ body: "Edited" });
   compose.touch();
   await compose.save();
@@ -633,9 +657,9 @@ test("clearing the send time closes the email as a draft, and a bad address keep
 test("an AI reply gets each email's own words, not the quoted history under it", async () => {
   const quote = `On Mon, 23 Nov 2026 at 09:00, Ana <${ME}> wrote:\n> ${"Earlier text. ".repeat(400)}`;
   const latest = message({ id: "m2", text: `Here is our feedback on the wireframes.\n\n${quote}` });
-  const { backend, compose, mail } = setup(fakeMail({ selected: "t1", messages: [message(), latest] }));
+  const { backend, compose, mail } = setup(fakeMail({ selected: rowKey("t1"), messages: [message(), latest] }));
   await compose.reply("reply", latest);
-  mail.selected = "other";
+  mail.selected = rowKey("other");
   mail.messages = [message({ text: "Another account's conversation" })];
   await compose.aiReply("");
   const { conversation } = backend.of("ai_draft_reply")[0].args;
@@ -645,9 +669,9 @@ test("an AI reply gets each email's own words, not the quoted history under it",
 });
 
 test("an email's own text stops where its quoted history starts, and one that's all quote keeps it", () => {
-  expect(messageText({ text: "Sounds good.\n\nOn Tue, 24 Nov 2026, Ben <b@x.net>\nwrote:\n> Lunch?", html: null })).toBe(
-    "Sounds good.",
-  );
+  expect(
+    messageText({ text: "Sounds good.\n\nOn Tue, 24 Nov 2026, Ben <b@x.net>\nwrote:\n> Lunch?", html: null }),
+  ).toBe("Sounds good.");
   expect(messageText({ text: "Done.\n\n-----Original Message-----\nFrom: Ben", html: null })).toBe("Done.");
   expect(messageText({ text: "Thanks!\n\nFrom: Ben Ito\nSent: Monday\nHi", html: null })).toBe("Thanks!");
   expect(messageText({ text: "> only a quote", html: null })).toBe("> only a quote");
@@ -710,7 +734,13 @@ test("Check before sending asks first, and going back keeps the email open", asy
   const asked: string[] = [];
   let answer = false;
   ui.view.confirm = async (title) => (asked.push(title), answer);
-  ui.view.read = () => ({ fields: { to: "ben@example.net", subject: "" }, text: "Hi", html: "Hi", written: 2, own: "Hi" });
+  ui.view.read = () => ({
+    fields: { to: "ben@example.net", subject: "" },
+    text: "Hi",
+    html: "Hi",
+    written: 2,
+    own: "Hi",
+  });
   await compose.write();
   await compose.send();
   expect(asked).toEqual(["Send without a subject?"]);
@@ -733,17 +763,24 @@ test("a reopened draft is the message flagged as a draft, even when a reply came
   const { backend, ui, compose } = setup(fakeMail({ threads: [{ id: "t9", account: ME } as never] }));
   backend.threads.set("t9", [
     message({ id: "m1", message_id: "<m1@example.net>" }),
-    message({ id: "d", sender: ME, recipients: "ben@example.net", subject: "Re: Lunch", text: "My reply", draft: true }),
+    message({
+      id: "d",
+      sender: ME,
+      recipients: "ben@example.net",
+      subject: "Re: Lunch",
+      text: "My reply",
+      draft: true,
+    }),
     message({ id: "m2", message_id: "<m2@example.net>", text: "Also, Thursday?" }),
   ]);
-  await compose.openDraft("t9", () => {});
+  await compose.openDraft(rowKey("t9"), () => {});
   expect(ui.shown[0].fields.body).toContain("My reply");
   expect(compose.state?.context?.in_reply_to).toBe("<m1@example.net>");
 });
 
 test("Reply answers the newest sent or received email, not the user's own draft", async () => {
   const mail = fakeMail({
-    selected: "t1",
+    selected: rowKey("t1"),
     threads: [{ id: "t1", account: ME } as never],
     messages: [message(), message({ id: "d", sender: ME, recipients: "zed@example.net", draft: true })],
   });
@@ -753,7 +790,16 @@ test("Reply answers the newest sent or received email, not the user's own draft"
 });
 
 test("editing a scheduled email leaves it scheduled when the open draft can't be closed", async () => {
-  const row = { id: 7, account: ME, draft_id: "d7", send_at: Date.now() + 86_400_000, sending: false, error: null, draft: {}, ui: { fields: {}, opts: {} } };
+  const row = {
+    id: 7,
+    account: ME,
+    draft_id: "d7",
+    send_at: Date.now() + 86_400_000,
+    sending: false,
+    error: null,
+    draft: {},
+    ui: { fields: {}, opts: {} },
+  };
   const { backend, ui, compose } = setup(fakeMail({ scheduledRows: new Map([["s7", row as unknown as Scheduled]]) }));
   await compose.write();
   backend.failing.add("save_draft");
@@ -790,4 +836,280 @@ test("closing the composer mid-send doesn't save a second copy of the draft", as
   expect(backend.of("save_draft")).toHaveLength(0);
   expect(backend.of("send")).toHaveLength(1);
   expect(ui.isOpen()).toBe(false);
+});
+
+function fakeStore() {
+  const records = new Map<string, Recovery>();
+  const store: RecoveryStore = {
+    all: async () => [...records.values()].map((r) => structuredClone(r)),
+    put: async (r) => void records.set(r.recovery, structuredClone(r)),
+    delete: async (id) => void records.delete(id),
+  };
+  return { records, store };
+}
+
+const stored = (mail = fakeMail(), saved = fakeStore(), backend = fakeBackend()) => {
+  const ui = fakeView();
+  return { ...saved, backend, ui, compose: createComposer(mail, ui.view, backend.invoke, saved.store) };
+};
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const file: OutFile = { name: "plan.pdf", mime: "application/pdf", data: "abc", size: 3 };
+
+test("an unsaved email comes back after a restart with its files and account, until it's saved", async () => {
+  const first = stored();
+  first.backend.failing.add("save_draft");
+  await first.compose.open({}, { account: WORK });
+  first.ui.type({ to: "ben@example.net", body: "Not on the server yet" });
+  await first.compose.addFiles([{ name: file.name } as File], async () => file);
+  first.compose.touch();
+  await first.compose.save();
+  await tick();
+
+  const next = stored(fakeMail(), first);
+  await next.compose.recover();
+  expect(next.ui.shown[0].fields.body).toBe("Not on the server yet");
+  expect(next.compose.state).toMatchObject({ account: WORK, attachments: [file] });
+  await next.compose.save();
+  await tick();
+  expect(next.records.size).toBe(0);
+});
+
+test("a From change keeps the old draft until the new account has a copy, even across a restart", async () => {
+  const first = stored();
+  await first.compose.write();
+  first.ui.type({ to: "ben@example.net", body: "Moving accounts" });
+  first.compose.touch();
+  await first.compose.save();
+  first.backend.failing.add("save_draft");
+  first.compose.setAccount(WORK);
+  expect(await first.compose.save()).toBe(false);
+  await tick();
+  expect(first.backend.of("delete_draft")).toEqual([]);
+
+  const next = stored(fakeMail(), first);
+  await next.compose.recover();
+  await next.compose.save();
+  await tick();
+  expect(next.backend.of("save_draft")[0].args).toMatchObject({ account: WORK, draftId: null });
+  expect(next.backend.of("delete_draft")[0].args).toEqual({ account: ME, draftId: "d1" });
+});
+
+test("a failed save retries on its own", async () => {
+  jest.useFakeTimers();
+  const { backend, ui, compose } = setup();
+  await compose.write();
+  ui.type({ to: "ben@example.net", body: "Offline" });
+  backend.failing.add("save_draft");
+  compose.touch();
+  jest.advanceTimersByTime(1600);
+  await flush();
+  backend.failing.clear();
+  jest.advanceTimersByTime(5000);
+  await flush();
+  expect(backend.drafts.size).toBe(1);
+});
+
+test("signing out drops that account's recovery copies and open email; the demo keeps none", async () => {
+  const signed = stored();
+  await signed.compose.open({}, { account: WORK });
+  signed.compose.touch();
+  await signed.compose.forgetAccount(WORK);
+  expect(signed.records.size).toBe(0);
+  expect(signed.compose.state).toBeNull();
+
+  const demo = stored(fakeMail({ demo: true }));
+  await demo.compose.open({}, { account: ME });
+  demo.compose.touch();
+  await tick();
+  expect(demo.records.size).toBe(0);
+  demo.records.set("real", { recovery: "real", account: ME, fields: {}, options: {} });
+  await demo.compose.forgetAccount(ME);
+  expect(demo.records.has("real")).toBe(true);
+});
+
+async function leftOver(options: Partial<Recovery["options"]>) {
+  const saved = fakeStore();
+  saved.records.set("r1", { recovery: "r1", account: ME, fields: { to: "ben@example.net" }, options });
+  return saved;
+}
+
+test("a leftover copy of a scheduled email is dropped without pausing the send", async () => {
+  const saved = await leftOver({ draftId: "d1", resumeAt: null });
+  const backend = fakeBackend();
+  const invoke = (async (cmd: string, args?: Record<string, unknown>) =>
+    cmd === "scheduled"
+      ? [{ id: 1, account: ME, draft_id: "d1" }]
+      : backend.invoke(cmd, args)) as typeof backend.invoke;
+  const ui = fakeView();
+  await createComposer(fakeMail(), ui.view, invoke, saved.store).recover();
+  await tick();
+  expect(backend.of("take_scheduled")).toEqual([]);
+  expect(ui.isOpen()).toBe(false);
+  expect(saved.records.size).toBe(0);
+});
+
+test("a crash during delivery requires review before a copy can reopen", async () => {
+  const saved = fakeStore();
+  const first = fakeView();
+  const invoke = async (cmd: string) => {
+    expect(cmd).toBe("send");
+    expect([...saved.records.values()][0]?.sending).toBe(true);
+    first.type({ body: "Last edit" });
+    compose.touch();
+    await tick();
+    expect([...saved.records.values()][0]?.sending).toBe(true);
+    throw new Error("Lost connection");
+  };
+  const compose = createComposer(fakeMail(), first.view, invoke, saved.store);
+  await compose.write({ to: "ben@example.net", subject: "Status" });
+  await compose.send();
+  expect(first.errors).toContain("Error: Lost connection");
+  const next = stored(fakeMail(), saved);
+  next.ui.view.confirm = async () => false;
+  await next.compose.recover();
+  expect(next.ui.isOpen()).toBe(false);
+  expect(next.records.size).toBe(1);
+  next.ui.view.confirm = async () => true;
+  await next.compose.recover();
+  expect(next.ui.shown[0].fields.subject).toBe("Status");
+  expect(next.ui.shown[0].fields.body).toBe("Last edit");
+  expect(next.backend.of("send")).toHaveLength(0);
+  await next.compose.close(true);
+});
+
+test("a failed schedule restore blocks quit and keeps its send time for retry", async () => {
+  const { compose, backend, records } = stored();
+  const resumeAt = Date.now() + 3_600_000;
+  await compose.open({ to: "ben@example.net", subject: "Later" }, { resumeAt });
+  backend.failing.add("schedule_send");
+  await expect(compose.flush()).rejects.toThrow("still open");
+  await tick();
+  expect(compose.state?.resumeAt).toBe(resumeAt);
+  expect([...records.values()][0].options.resumeAt).toBe(resumeAt);
+  backend.failing.clear();
+  await compose.flush();
+  await tick();
+  expect(backend.scheduled.size).toBe(1);
+  expect(records.size).toBe(0);
+});
+
+test("a failed close cannot reopen an email after its account was removed", async () => {
+  const mail = fakeMail();
+  const { compose, backend, ui } = stored(mail);
+  await compose.write();
+  ui.type({ body: "Unsaved" });
+  compose.touch();
+  backend.failing.add("save_draft");
+  const closing = compose.close();
+  mail.accounts = [WORK];
+  await compose.forgetAccount(ME);
+  await closing;
+  expect(compose.state).toBeNull();
+  expect(ui.isOpen()).toBe(false);
+});
+
+test("a Drafts row cut off before its id loaded is recovered only once the id and Bcc are known", async () => {
+  const saved = await leftOver({ thread: "t1", draftId: null });
+  const next = stored(fakeMail(), saved);
+  next.backend.failing.add("find_draft");
+  await next.compose.recover();
+  expect(next.ui.isOpen()).toBe(false);
+  expect(saved.records.size).toBe(1);
+
+  next.backend.failing.clear();
+  next.backend.found.set("t1", ["d9", "m1", "cleo@example.net"]);
+  await next.compose.recover();
+  expect(next.compose.state?.draftId).toBe("d9");
+  expect(next.ui.shown[0].fields.bcc).toBe("cleo@example.net");
+});
+
+test("removing an account stops its Undo send countdown", async () => {
+  settings.composer.undoSendSeconds = 5;
+  const { ui, compose } = setup();
+  await compose.write();
+  ui.type({ to: "ben@example.net", subject: "Hi", body: "Bye" });
+  await compose.send();
+  await compose.forgetAccount(ME);
+  expect(compose.undoSend()).toBe(false);
+});
+
+test("a failed attachment blocks every write until it's retried or removed", async () => {
+  const { backend, ui, compose } = setup();
+  await compose.open({ to: "ben@example.net", subject: "Files" }, { draftId: null });
+  backend.failing.add("attachment_data");
+  await compose.attachFrom(
+    message({ attachments: [{ idx: 1, filename: "a.pdf", mime: "application/pdf", size: 3, content_id: null }] }),
+    ME,
+  );
+  compose.touch();
+  expect(await compose.save()).toBe(false);
+  await compose.send();
+  await compose.close();
+  expect(backend.of("save_draft")).toEqual([]);
+  expect(backend.of("send")).toEqual([]);
+  expect(ui.isOpen()).toBe(true);
+  backend.failing.clear();
+  await compose.retryFile(0);
+  expect(await compose.save()).toBe(true);
+});
+
+test("opening a scheduled email from Drafts takes it off the schedule first", async () => {
+  const row = {
+    id: 7,
+    account: ME,
+    draft_id: "r-7",
+    send_at: Date.now() + 3_600_000,
+    ui: { fields: { to: "ben@example.net" }, opts: {} },
+  };
+  const { backend, compose } = setup();
+  const invoke = (async (cmd: string, args?: Record<string, unknown>) =>
+    cmd === "scheduled" ? [row] : backend.invoke(cmd, args)) as typeof backend.invoke;
+  const ui = fakeView();
+  const composer = createComposer(fakeMail(), ui.view, invoke);
+  backend.delays.set("take_scheduled", 10);
+  const opening = composer.open({}, { draftId: "r-7" });
+  await flush();
+  expect(await composer.write()).toBeUndefined();
+  await opening;
+  expect(backend.of("take_scheduled")).toHaveLength(1);
+  expect(composer.state?.resumeAt).toBe(row.send_at);
+  expect(compose.state).toBeNull();
+});
+
+test("offline, a draft opens unless a schedule is, or could be, in its conversation", async () => {
+  const later = Date.now() + 3_600_000;
+  const row = (thread?: string) => ({
+    id: 7,
+    account: ME,
+    draft_id: "r-7",
+    send_at: later,
+    ui: { fields: {}, opts: {}, thread },
+  });
+  async function attempt(thread?: string, multiple = false) {
+    const { backend } = setup();
+    backend.failing.add("find_draft");
+    backend.threads.set("t9", [message({ id: "m9", draft: true })]);
+    if (multiple) backend.threads.get("t9")!.push(message({ id: "m10", draft: true }));
+    const invoke = (async (cmd: string, args?: Record<string, unknown>) =>
+      cmd === "scheduled" ? [row(thread)] : backend.invoke(cmd, args)) as typeof backend.invoke;
+    const composer = createComposer(
+      fakeMail({ threads: [{ id: "t9", account: ME } as never] }),
+      fakeView().view,
+      invoke,
+    );
+    await composer.openDraft(rowKey("t9"), () => {});
+    return { paused: backend.of("take_scheduled").length, open: !!composer.state };
+  }
+  expect(await attempt("other")).toEqual({ paused: 0, open: true });
+  expect(await attempt("t9")).toEqual({ paused: 1, open: true });
+  expect(await attempt("t9", true)).toEqual({ paused: 0, open: false });
+  expect(await attempt(undefined)).toEqual({ paused: 0, open: false });
+});
+
+test("a schedule remembers its draft's conversation", async () => {
+  const { backend, compose } = setup();
+  await compose.open({ to: "ben@example.net", subject: "Later", body: "<p>A message long enough</p>" });
+  expect(await compose.schedule(new Date(Date.now() + 3_600_000))).toBe(true);
+  expect(backend.of("schedule_send")[0].args.ui).toMatchObject({ thread: "thread-d1" });
 });

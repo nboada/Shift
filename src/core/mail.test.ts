@@ -72,7 +72,7 @@ function fakeBackend(mail: Stored[], { listed = Infinity, page = 2 } = {}) {
   };
 
   const commands: Record<string, (a: any) => unknown> = {
-    status: () => ({ accounts: [ANA, WORK], imap: [WORK], broken: [] }),
+    status: () => ({ accounts: [ANA, WORK], imap: [WORK], broken: [], demo: false }),
     labels: ({ accounts }) => {
       const inbox = mail.filter((s) => inScope(s, accounts) && synced(s) && s.labels.has("INBOX"));
       return [
@@ -98,8 +98,20 @@ function fakeBackend(mail: Stored[], { listed = Infinity, page = 2 } = {}) {
       }
       return [added, more];
     },
-    search: ({ query, accounts }) =>
-      mail.filter((s) => inScope(s, accounts) && s.subject.toLowerCase().includes(query)).map(row),
+    search_local: ({ query, accounts }) =>
+      mail
+        .filter((s) => inScope(s, accounts) && synced(s) && s.subject.toLowerCase().includes(query))
+        .slice(0, 100)
+        .map(row),
+    search_page: ({ query, account, cursor }) => {
+      const hits = mail.filter((s) => s.account === account && s.subject.toLowerCase().includes(query));
+      const offset = Number(cursor);
+      return {
+        rows: hits.slice(offset, offset + page).map(row),
+        next: hits.length > offset + page ? String(offset + page) : null,
+        local: false,
+      };
+    },
     thread: ({ account, id }): Message[] => {
       const s = find(account, id);
       return [
@@ -139,9 +151,10 @@ function fakeBackend(mail: Stored[], { listed = Infinity, page = 2 } = {}) {
 
   async function invoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
     calls.push(cmd);
-    const wait = delays.get(`${cmd} ${(args.accounts as string[] | undefined)?.join(",")}`);
+    const wait = delays.get(`${cmd} ${args.account ?? (args.accounts as string[] | undefined)?.join(",")}`);
     if (wait) await new Promise((r) => setTimeout(r, wait));
-    if (failing.has(cmd) && cmd !== "modify" && cmd !== "modify_many" && cmd !== "delete_forever") throw `${cmd} failed`;
+    if (failing.has(cmd) && cmd !== "modify" && cmd !== "modify_many" && cmd !== "delete_forever")
+      throw `${cmd} failed`;
     return commands[cmd](args) as T;
   }
   const listen = <T>(event: string, handler: (e: { payload: T }) => void) => {
@@ -252,8 +265,8 @@ test("opening a thread loads its messages and marks it read", async () => {
   const { core, backend } = setup();
   await core.loadThreads();
   let shown: Message[] = [];
-  expect(await core.openThread("t1", (m) => (shown = m))).toBe(true);
-  expect(core.selected).toBe("t1");
+  expect(await core.openThread(core.rowKey({ account: ANA, id: "t1" }), (m) => (shown = m))).toBe(true);
+  expect(core.selected).toBe(core.rowKey({ account: ANA, id: "t1" }));
   expect(shown.map((m) => m.subject)).toEqual(["Lunch on Friday"]);
   expect(core.messages).toBe(shown);
   expect(backend.mail.find((s) => s.id === "t1")!.labels.has("UNREAD")).toBe(false);
@@ -266,8 +279,8 @@ test("opening leaves mail unread when Settings say so, and a late answer doesn't
   const { core, backend } = setup();
   await core.loadThreads();
   backend.delays.set("thread undefined", 30);
-  const first = core.openThread("t1");
-  const second = core.openThread("w1");
+  const first = core.openThread(core.rowKey({ account: ANA, id: "t1" }));
+  const second = core.openThread(core.rowKey({ account: WORK, id: "w1" }));
   expect(await first).toBe(false);
   expect(await second).toBe(true);
   expect(core.messages[0].subject).toBe("Deploy notes");
@@ -297,7 +310,7 @@ test("loadMore appends the next page and stops at the end", async () => {
 
 test("search results from several accounts arrive one account at a time and merge", async () => {
   const { core, backend, events } = setup();
-  backend.delays.set(`search ${WORK}`, 30);
+  backend.delays.set(`search_page ${WORK}`, 30);
   core.search = "invoice";
   const done = core.loadThreads();
   await new Promise((r) => setTimeout(r, 10));
@@ -312,7 +325,7 @@ test("a failed account's search keeps the other account's results and reports th
   const invoke = backend.invoke;
   const core2 = createMailCore(
     (<T>(cmd: string, args?: Record<string, unknown>) =>
-      cmd === "search" && (args?.accounts as string[])[0] === WORK
+      cmd === "search_page" && args?.account === WORK
         ? Promise.reject("offline")
         : invoke<T>(cmd, args)) as typeof invoke,
     backend.listen,
@@ -321,6 +334,68 @@ test("a failed account's search keeps the other account's results and reports th
   core2.search = "invoice";
   await expect(core2.loadThreads()).rejects.toBe("offline");
   expect(ids(core2.threads)).toEqual(["t2"]);
+});
+
+test("older matches use only outstanding cursors, retry failed pages and merge duplicate preview hits", async () => {
+  const rows = Array.from({ length: 101 }, (_, i) => stored(ANA, String(i), "Invoice", 101 - i, "INBOX"));
+  rows.push(stored(WORK, "0", "Invoice", 102, "INBOX"));
+  const { core, backend } = setup(rows, { page: 100 });
+  await core.submitSearch("invoice");
+  expect(core.threads).toHaveLength(101);
+  expect(core.searchStatus().action).toBe("Load older matches");
+  backend.failing.add("search_page");
+  await expect(core.moreMatches()).rejects.toBe("search_page failed");
+  expect(core.searchStatus().action).toBe("Retry failed searches");
+  backend.failing.clear();
+  await Promise.all([core.moreMatches(), core.moreMatches()]);
+  expect(core.threads).toHaveLength(102);
+  expect(core.threads.at(-1)?.id).toBe("100");
+  expect(core.searchStatus().incomplete).toBe(false);
+  await core.moreMatches();
+  expect(backend.calls.filter((c) => c === "search_page")).toHaveLength(4);
+});
+
+test("typing again while previewing cancels the pending submission and reuses a preview", async () => {
+  const { core, backend } = setup();
+  core.beginSearch("invoice");
+  const first = core.previewSearch("invoice");
+  const submitted = core.submitSearch("invoice");
+  core.beginSearch("lunch");
+  await Promise.all([first, submitted]);
+  expect(backend.calls).toEqual(["search_local"]);
+  expect(core.threads).toEqual([]);
+  await core.previewSearch("lunch");
+  expect(ids(core.threads)).toEqual(["t1"]);
+  expect(core.searchStatus().incomplete).toBe(true);
+});
+
+test("late pages cannot replace a new query or offer old cursors", async () => {
+  const { core, backend } = setup(defaultMail(), { page: 1 });
+  backend.delays.set(`search_page ${ANA}`, 20);
+  core.search = "i";
+  const pending = core.loadThreads();
+  core.beginSearch("deploy");
+  await core.previewSearch("deploy");
+  await pending;
+  expect(ids(core.threads)).toEqual(["w1"]);
+  expect(core.searchStatus().action).toBe("");
+});
+
+test("empty cached results still report incomplete coverage and the oldest cached date", async () => {
+  const { backend } = setup();
+  const core = createMailCore(
+    <T>(cmd: string, args?: Record<string, unknown>) =>
+      cmd === "search_page"
+        ? Promise.resolve({ rows: [], next: null, local: true, oldest: at(4) } as T)
+        : backend.invoke<T>(cmd, args),
+    backend.listen,
+  );
+  core.setAccounts([ANA]);
+  await core.submitSearch("missing");
+  const status = core.searchStatus();
+  expect(status.incomplete).toBe(true);
+  expect(status.details).toContain(ANA);
+  expect(status.details).toContain(new Date(at(4)).toLocaleDateString());
 });
 
 test("a mail-changed event refreshes the labels and the current list, once per burst", async () => {
@@ -451,7 +526,7 @@ test("a draft that's been sent counts as a change to the open conversation", asy
   const { core, backend, next } = setup();
   backend.mail.find((s) => s.id === "t2")!.draft = true;
   await core.loadThreads();
-  await core.openThread("t2");
+  await core.openThread(core.rowKey({ account: ANA, id: "t2" }));
   expect(await core.openChanged()).toBe(false);
 
   // Sent elsewhere (the send timer): same number of emails, but the draft is now the sent email.
@@ -467,7 +542,7 @@ test("while replying, a saved draft isn't a change to the open conversation, but
   const t2 = backend.mail.find((s) => s.id === "t2")!;
   t2.draft = true;
   await core.loadThreads();
-  await core.openThread("t2");
+  await core.openThread(core.rowKey({ account: ANA, id: "t2" }));
 
   const refresh = async () => {
     const refreshed = next("refreshed");
@@ -486,11 +561,12 @@ test("while replying, a saved draft isn't a change to the open conversation, but
 
 test("switching threads clears the previous reply context even when the new thread fails to load", async () => {
   const { core, backend } = setup();
+  core.mailbox = null;
   await core.loadThreads();
-  await core.openThread("t2");
+  await core.openThread(core.rowKey({ account: ANA, id: "t2" }));
   expect(core.messages).toHaveLength(1);
   backend.failing.add("thread");
-  const opening = core.openThread("w2");
+  const opening = core.openThread(core.rowKey({ account: WORK, id: "w2" }));
   expect(core.messages).toEqual([]);
   await expect(opening).rejects.toBeDefined();
   expect(core.messages).toEqual([]);
@@ -563,4 +639,64 @@ test("undo puts a row back in search results, which a refresh doesn't reload", a
   await core.undoable(t, [], ["INBOX"]);
   await core.undo();
   expect(ids(core.threads)).toEqual(["t2"]);
+});
+
+test("identical thread ids select, read and archive only the intended account", async () => {
+  const { core, backend } = setup([
+    stored(ANA, "same", "Personal", 20, "INBOX"),
+    stored(WORK, "same", "Work", 19, "INBOX", "UNREAD"),
+  ]);
+  await core.loadThreads();
+  const personal = core.threads.find((t) => t.account === ANA)!;
+  const work = core.threads.find((t) => t.account === WORK)!;
+  const key = core.rowKey(work);
+  expect(core.byKey(key)).toBe(work);
+  expect(await core.openThread(key)).toBe(true);
+  expect(core.messages[0].subject).toBe("Work");
+  expect(core.sectionOf(personal)).toBe("seen");
+  expect(backend.mail[1].labels.has("UNREAD")).toBe(false);
+  core.threads = [personal];
+  await core.undoable(work, [], ["INBOX"]);
+  expect(backend.mail[0].labels.has("INBOX")).toBe(true);
+  expect(backend.mail[1].labels.has("INBOX")).toBe(false);
+  await core.undo();
+  expect(new Set(core.threads.map(core.rowKey))).toEqual(new Set([core.rowKey(personal), key]));
+  expect(await core.openThread("same")).toBe(false);
+});
+
+test("search from Scheduled or Drafts opens ordinary mail and prefetches neighbours", async () => {
+  for (const mailbox of ["SCHEDULED", "DRAFT"]) {
+    const { core, backend } = setup();
+    core.mailbox = null;
+    await core.loadThreads();
+    core.mailbox = mailbox;
+    core.showResults(
+      "invoice",
+      core.threads.filter((t) => t.subject.toLowerCase().includes("invoice")),
+    );
+    expect(core.inMailbox(mailbox)).toBe(false);
+    expect(await core.openThread(core.rowKey(core.threads[1]))).toBe(true);
+    expect(core.messages[0].subject).toBe("Old invoice");
+    expect(backend.calls.filter((c) => c === "thread")).toHaveLength(2);
+  }
+});
+
+test("undo restores labels without inserting rows into another scope, mailbox or search", async () => {
+  for (const change of ["account", "mailbox", "query"]) {
+    const { core, backend } = setup();
+    core.setScope([ANA]);
+    await core.loadThreads();
+    const [t] = core.threads;
+    core.showResults("lunch", []);
+    await core.undoable(t, [], ["INBOX"]);
+    if (change === "account") core.setScope([WORK]);
+    if (change === "mailbox") core.mailbox = "SENT";
+    if (change === "query") core.showResults("invoice", []);
+    const undone = core.undo();
+    expect(core.threads).toEqual([]);
+    await undone;
+    // An active search is run again rather than patched.
+    expect(backend.calls.includes("search_page")).toBe(true);
+    expect(backend.mail[0].labels.has("INBOX")).toBe(true);
+  }
 });

@@ -55,6 +55,7 @@
     "allow-unsubscribe",
     "allow-get-settings",
     "allow-search-local",
+    "allow-search-page",
     "allow-suggest-senders",
     "allow-suggest-contacts",
     "allow-save-draft",

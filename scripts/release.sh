@@ -33,6 +33,7 @@ bun test
 bun run build
 bun run format:check
 (cd src-tauri && cargo fmt --check && cargo test && cargo clippy --all-targets -- -D warnings)
+bun run test:demo
 
 PUBLISH=0
 if [ "${1:-}" = "--publish" ]; then PUBLISH=1; shift; fi

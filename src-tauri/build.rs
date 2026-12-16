@@ -55,6 +55,7 @@ fn main() {
             "unsubscribe",
             "get_settings",
             "search_local",
+            "search_page",
             "suggest_senders",
             "suggest_contacts",
             "save_draft",

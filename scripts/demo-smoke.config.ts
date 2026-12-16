@@ -1,4 +1,4 @@
-import { defineConfig, mergeConfig } from "vite";
+import { defineConfig, mergeConfig, type Plugin } from "vite";
 import base from "../vite.config";
 
 export default defineConfig(async (env) =>
@@ -14,7 +14,7 @@ export default defineConfig(async (env) =>
             source +
             `
         import { smoke } from "/scripts/demo-smoke.ts";
-        void smoke(mail, () => { drawn = 1000; renderThreads(); });
+        void smoke(mail, compose, (size) => { drawn = size; renderThreads(); });
       `
           );
         },
@@ -23,7 +23,7 @@ export default defineConfig(async (env) =>
             server.config.logger.info("SHIFT_DEMO_RESULT " + JSON.stringify(result));
           });
         },
-      },
+      } satisfies Plugin,
     ],
   }),
 );

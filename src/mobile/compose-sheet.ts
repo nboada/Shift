@@ -1,7 +1,7 @@
 // The phone's compose sheet: a full-screen sheet that slides up, with the formatting bar on the keyboard. What it does
 // (drafts, sending, Undo send, Send later, replies, attachments) is the shared core in core/composer.ts.
 import { invoke } from "@tauri-apps/api/core";
-import { attachmentButton, fileIcon } from "../attachments";
+import { composeFilesHtml, handleComposeFile } from "../attachments";
 import { textToHtml } from "../compose";
 import { AI_EDITS, createComposer, editorContent, ownText, swapSignature } from "../core/composer";
 import type { MailCore, Message } from "../core/mail";
@@ -90,9 +90,9 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
   }
 
   function renderFiles() {
-    const list = compose.state?.attachments ?? [];
-    files.hidden = !list.length;
-    files.innerHTML = list.map((f, i) => attachmentButton(fileIcon(f.mime, f.name), f.name, f.size, { i }, true)).join("");
+    const s = compose.state;
+    files.hidden = !s || !(s.attachments.length + s.missing.length);
+    files.innerHTML = s ? composeFilesHtml(s.attachments, s.missing) : "";
   }
 
   const fields = () => ({
@@ -156,7 +156,7 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
     status,
     error,
     files: renderFiles,
-    busy: (on) => ($<HTMLButtonElement>(".mc-send").disabled = on),
+    busy: (on) => (d.inert = on),
     kept: (f, state) =>
       void toast(`Saved to Drafts${f.subject ? `: ${f.subject}` : ""}`, {
         icon: "file",
@@ -187,8 +187,7 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
   d.addEventListener("click", (e) => {
     const act = (e.target as Element).closest<HTMLElement>("[data-act]")?.dataset.act;
     if (act) void run(act);
-    const remove = (e.target as Element).closest<HTMLElement>(".attachment-remove");
-    if (remove) compose.removeFile(Number(remove.closest<HTMLElement>(".attachment")!.dataset.i));
+    if (files.contains(e.target as Node)) handleComposeFile(e.target as Element, compose);
   });
   // Format buttons keep the editor's focus, so the keyboard stays up.
   tools.addEventListener("mousedown", (e) => {
@@ -319,7 +318,9 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
   async function link() {
     const { from, to } = editor.state.selection;
     const current = editor.getAttributes("link").href ?? "";
-    const v = (await askText({ title: "Link", message: "Paste or type a web or email address.", confirm: "Add", value: current }))?.trim();
+    const v = (
+      await askText({ title: "Link", message: "Paste or type a web or email address.", confirm: "Add", value: current })
+    )?.trim();
     if (v === undefined) return;
     const href = !v || /^[a-z][\w+.-]*:/i.test(v) ? v : /^[^/\s]+@[^/\s]+$/.test(v) ? `mailto:${v}` : `https://${v}`;
     const chain = editor.chain().focus().setTextSelection({ from, to }).extendMarkRange("link");
@@ -339,7 +340,14 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
   function later() {
     const times = quickTimes(new Date(), settings.scheduling);
     actionSheet("Send later", [
-      ...times.map((t): Item => ({ label: t.label, detail: formatWhen(t.at), icon: "clock", run: () => void compose.schedule(t.at) })),
+      ...times.map(
+        (t): Item => ({
+          label: t.label,
+          detail: formatWhen(t.at),
+          icon: "clock",
+          run: () => void compose.schedule(t.at),
+        }),
+      ),
       { label: "Pick Date & Time…", icon: "calendar", run: () => pickTime(times.find((t) => t.id === "tomorrow")!.at) },
     ]);
   }
@@ -362,7 +370,11 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
     const update = () => {
       const t = input.value ? new Date(input.value) : null;
       const past = !t || t.getTime() <= Date.now();
-      p.querySelector(".mc-summary")!.textContent = !t ? "Pick a time" : past ? "That time has passed" : `Sends ${formatWhen(t)}`;
+      p.querySelector(".mc-summary")!.textContent = !t
+        ? "Pick a time"
+        : past
+          ? "That time has passed"
+          : `Sends ${formatWhen(t)}`;
       go.disabled = past;
     };
     input.addEventListener("input", update);
@@ -387,8 +399,8 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
   }
 
   async function aiWrite(work: () => Promise<string>, range: { from: number; to: number }) {
-  const owner = compose.state;
-  const original = editor.state.doc;
+    const owner = compose.state;
+    const original = editor.state.doc;
     const b = $<HTMLButtonElement>("[data-act=ai]");
     b.disabled = true;
     b.classList.add("busy");
@@ -422,7 +434,11 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
         run: () => void aiWrite(() => compose.aiReply(own.text), own),
       });
     if (own.text) {
-      items.push(...AI_EDITS.map(([label, glyph, instruction]): Item => ({ label, icon: glyph, run: () => void rewrite(instruction) })));
+      items.push(
+        ...AI_EDITS.map(
+          ([label, glyph, instruction]): Item => ({ label, icon: glyph, run: () => void rewrite(instruction) }),
+        ),
+      );
       items.push({
         label: "Custom instruction…",
         icon: "pencil",
@@ -439,6 +455,7 @@ export function createComposeSheet(mail: MailCore, on: { discarded?: (thread: st
     actionSheet(editor.state.selection.empty ? "Write with AI" : "Edit the selection", items);
   }
 
+  void compose.recover();
   return {
     write: () => compose.write(),
     reply: (kind: ReplyKind, m?: Message) => compose.reply(kind, m),

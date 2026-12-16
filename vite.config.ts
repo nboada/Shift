@@ -1,10 +1,10 @@
-import { defineConfig } from "vite";
+import { defineConfig, type UserConfig } from "vite";
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
-export default defineConfig(() => ({
+export default defineConfig((): UserConfig => ({
   plugins: [
     {
       // The CSP in index.html allows Vite's dev websocket; a release build has no dev server, so it goes.

@@ -19,6 +19,6 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src"],
+  "include": ["src", "vite.config.ts", "scripts/demo-smoke.config.ts", "scripts/demo-smoke.ts"],
   "exclude": ["src/**/*.test.ts"]
 }

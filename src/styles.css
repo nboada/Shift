@@ -1820,3 +1820,7 @@ button.secondary:disabled { opacity: 0.5; }
 .threads { zoom: var(--list-text-zoom, 1); }
 /* Rows fading out of the list (renderThreads), over it and scaled like it. */
 .threads.list-ghosts { position: absolute; inset: 0; z-index: 2; padding: 0; overflow: hidden; pointer-events: none; }
+
+.search-status { padding: 10px 12px; color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.search-more { width: 100%; padding: 12px; color: var(--accent); font-weight: 600; }
+.search-more:hover { background: var(--hover); }

@@ -56,9 +56,9 @@ export type Scheduled = {
   error: string | null;
   draft: { to: string };
   /** The composer's own data for reopening it; only the UI reads `opts`. */
-  ui: { fields: Fields; opts: unknown };
+  ui: { fields: Fields; opts: unknown; thread?: string };
 };
-export type Status = { accounts: string[]; imap: string[]; broken: string[] };
+export type Status = { accounts: string[]; imap: string[]; broken: string[]; demo: boolean };
 export type Change = { t: Thread; add: string[]; remove: string[] };
 
 export type CoreEvent =
@@ -103,7 +103,26 @@ export const SECTIONS: [Section, string, string][] = [
 /** Gmail labels that act as folders: mail sits in at most one, and Archive is none of them. */
 export const FOLDERS = ["INBOX", "SPAM", "TRASH"];
 
+function labelsInScope(lists: Label[][]) {
+  if (lists.length === 1) return lists[0];
+  const merged = new Map<string, Label>();
+  for (const list of lists) {
+    for (const label of list) {
+      const id = label.kind === "user" ? `name:${label.name}` : label.id;
+      const found = merged.get(id);
+      if (found) {
+        found.unread += label.unread;
+        found.color ??= label.color;
+      } else merged.set(id, { ...label, id });
+    }
+  }
+  return [...merged.values()];
+}
+
 export type MailCore = ReturnType<typeof createMailCore>;
+
+const rowKey = ({ account, id }: Pick<Thread, "account" | "id">) => JSON.stringify([account, id]);
+export const parseRowKey = (key: string) => JSON.parse(key) as [string, string];
 
 /**
  * The mail state and the actions on it, shared by every interface. It reaches the backend only through `invoke` and
@@ -118,8 +137,16 @@ export function createMailCore(
 
   /** Bumped on every list load, so a slow result (a search, another mailbox) can't land after the user moved on. */
   let loadSeq = 0;
+  type SearchPage = { rows: Thread[]; next: string | null; local: boolean; oldest?: number | null };
+  type Coverage = Omit<SearchPage, "rows"> & { failed?: boolean; pending?: boolean };
+  const coverage = new Map<string, Coverage>();
+  const searchScope = (): string[] => mail.scope ?? mail.accounts.filter((a) => accountSettings(a).unified !== false);
+  let preview: Promise<void> | undefined;
+  let previewFailed = false;
+  let previewPending = false;
   let labelSeq = 0;
   let refreshQueued = false;
+  const removalHandlers = new Set<(account: string) => Promise<unknown>>();
   // Being deleted for good: the server goes first, so a refresh meanwhile would put these rows back for a moment.
   const deleting = new Set<string>();
   const emptying = new Set<string>();
@@ -133,13 +160,23 @@ export function createMailCore(
   /** Messages of the open email and its neighbours, loaded ahead so moving on doesn't wait. */
   const nearby = new Map<string, Promise<Message[]>>();
   // Archive, delete, spam and move, newest last; one entry per action, so Undo reverts a whole multi-selection.
-  const undoStack: Change[][] = [];
+  const viewKey = () => JSON.stringify([pageKey(), mail.scope, mail.search]);
+  const undoStack: { view: string | null; changes: Change[] }[] = [];
 
   const mail = {
+    rowKey,
+    byKey(key: string | null | undefined): Thread | undefined {
+      return key ? mail.threads.find((t) => rowKey(t) === key) : undefined;
+    },
+    inMailbox(id: string): boolean {
+      return !mail.search && mail.mailbox === id;
+    },
     /** Signed-in accounts, in the user's order (`accountOrder`), then oldest first. */
     accounts: [] as string[],
     /** Accounts signed in with a password over IMAP rather than with Google. */
     imapAccounts: new Set<string>(),
+    /** The fake mailbox (`SHIFT_DEMO`), as the backend reports it. */
+    demo: false,
     /** Which accounts the sidebar and list show; null is "All accounts". */
     scope: null as string[] | null,
     mailbox: "INBOX" as string | null,
@@ -167,7 +204,19 @@ export function createMailCore(
     async loadStatus() {
       const s = await invoke<Status>("status");
       mail.imapAccounts = new Set(s.imap);
+      mail.demo = s.demo;
       return s;
+    },
+
+    onAccountRemoved(fn: (account: string) => Promise<unknown>) {
+      removalHandlers.add(fn);
+    },
+
+    /** Remove accounts from scope before waiting for their local data to be deleted. */
+    async dropAccounts(left: string[]) {
+      const gone = mail.accounts.filter((a) => !left.includes(a));
+      mail.setAccounts(left);
+      await Promise.all(gone.flatMap((a) => [...removalHandlers].map((fn) => fn(a))));
     },
 
     /** Takes the accounts in any order and keeps them in the user's (Settings → Accounts). */
@@ -192,14 +241,17 @@ export function createMailCore(
 
     sectionOf(t: Thread): Section {
       if (t.starred && settings.inbox.pinnedOnTop) return "pinned";
-      if (!t.unread && !mail.keptUnread.has(t.id)) return "seen";
+      if (!t.unread && !mail.keptUnread.has(rowKey(t))) return "seen";
       if (!settings.inbox.splitUnread) return "new";
       return t.primary ? "people" : "notifications";
     },
 
     /** Smart Inbox order (pinned, unread people, unread notifications, seen) so j/k follows what's on screen. */
     sortForInbox(list: Thread[]) {
-      const rank = (t: Thread) => SECTIONS.findIndex(([key]) => key === mail.sectionOf(t));
+      const rank = (t: Thread) => {
+        const section = mail.sectionOf(t);
+        return SECTIONS.findIndex(([key]) => key === section);
+      };
       if (mail.smartInbox()) return [...list].sort((a, b) => rank(a) - rank(b) || b.date - a.date);
       // The plain Inbox list also keeps pinned mail on top; sort is stable, so each part stays newest first.
       return mail.pinnedFirst() ? [...list].sort((a, b) => Number(b.starred) - Number(a.starred)) : list;
@@ -212,9 +264,10 @@ export function createMailCore(
         mail.accounts.map(async (a) => [a, await invoke<Label[]>("labels", { accounts: [a] })] as const),
       );
       if (seq !== labelSeq || scope !== mail.scope) return;
-      const scoped = scope?.length === 1 ? perAccount.find(([a]) => a === scope[0])?.[1] : undefined;
-      const labels = scoped ?? (await invoke<Label[]>("labels", { accounts: scope }));
-      if (seq !== labelSeq || scope !== mail.scope) return;
+      const included = perAccount.filter(([a]) =>
+        scope?.length ? scope.includes(a) : accountSettings(a).unified !== false,
+      );
+      const labels = labelsInScope(included.map(([, list]) => list));
       mail.labels = labels;
       mail.userLabels = labels.filter((l) => l.kind === "user");
       mail.accountLabels = new Map(perAccount.map(([a, list]) => [a, list.filter((l) => l.kind === "user")]));
@@ -224,14 +277,14 @@ export function createMailCore(
 
     async loadThreads(): Promise<void> {
       const seq = ++loadSeq;
-      if (mail.mailbox === "SCHEDULED" && !mail.search) {
+      if (mail.inMailbox("SCHEDULED")) {
         const rows = await invoke<Scheduled[]>("scheduled", { accounts: mail.scope });
         if (seq !== loadSeq) return;
         mail.scheduledRows.clear();
         mail.threads = rows.map((r) => {
           // Row ids are numbered per account, so two accounts can both have row 1: the list id carries the account.
           const id = `${r.account}:${r.id}`;
-          mail.scheduledRows.set(id, r);
+          mail.scheduledRows.set(rowKey({ account: r.account, id }), r);
           return {
             id,
             account: r.account,
@@ -257,27 +310,127 @@ export function createMailCore(
         emit({ type: "loaded" });
         return;
       }
-      if (mail.search) return searchAccounts(mail.search, seq);
+      if (mail.search) {
+        if (!preview) mail.threads = [];
+        coverage.clear();
+        for (const account of searchScope()) coverage.set(account, { next: null, local: false });
+        return searchAccounts(mail.search, seq, [...coverage.keys()]);
+      }
       const list = await invoke<Thread[]>("threads", {
         label: mail.mailbox,
         accounts: mail.scope,
         limit: listLimits.get(pageKey()) ?? pageSize,
       });
       if (seq !== loadSeq) return;
-      const shown = emptying.has(mail.mailbox ?? "")
-        ? []
-        : list.filter((t) => !deleting.has(`${t.account} ${t.id}`));
+      const shown = emptying.has(mail.mailbox ?? "") ? [] : list.filter((t) => !deleting.has(rowKey(t)));
       mail.threads = mail.sortForInbox(shown);
       emit({ type: "threads" });
       emit({ type: "loaded" });
     },
 
-    /** Local search results as the user types; a list load still in flight mustn't replace them. */
-    showResults(query: string, rows: Thread[]) {
-      mail.search = query;
+    beginSearch(query: string | null) {
       loadSeq++;
+      coverage.clear();
+      preview = undefined;
+      previewFailed = false;
+      previewPending = !!query;
+      if (query || mail.search) mail.threads = [];
+      mail.search = query;
+    },
+
+    showResults(query: string, rows: Thread[]) {
+      mail.beginSearch(query);
+      previewPending = false;
+      preview = Promise.resolve();
       mail.threads = rows;
       emit({ type: "threads" });
+    },
+
+    previewSearch(query: string): Promise<void> {
+      if (query !== mail.search) return Promise.resolve();
+      const seq = loadSeq;
+      const scope = JSON.stringify(searchScope());
+      return (preview ??= invoke<Thread[]>("search_local", { query, accounts: mail.scope })
+        .then(
+          (rows) => {
+            if (seq === loadSeq && scope === JSON.stringify(searchScope())) mail.threads = rows;
+          },
+          () => {
+            if (seq === loadSeq) previewFailed = true;
+          },
+        )
+        .finally(() => {
+          if (seq !== loadSeq) return;
+          previewPending = false;
+          emit({ type: "threads" });
+        }));
+    },
+
+    async submitSearch(query: string) {
+      if (query !== mail.search) mail.beginSearch(query);
+      const seq = loadSeq;
+      const scope = JSON.stringify(searchScope());
+      await mail.previewSearch(query);
+      if (
+        seq === loadSeq &&
+        query === mail.search &&
+        scope === JSON.stringify(searchScope()) &&
+        !mail.searchStatus().busy
+      )
+        await mail.loadThreads();
+    },
+
+    searchStatus() {
+      const pages = [...coverage.values()];
+      const busy = previewPending || pages.some((p) => p.pending);
+      const failed = pages.some((p) => p.failed);
+      const more = pages.some((p) => !p.failed && p.next != null);
+      const incomplete = busy || !pages.length || failed || more || pages.some((p) => p.local);
+      const details = searchScope().map((account) => {
+        const page = coverage.get(account);
+        if (!page) return account;
+        const oldest = page.oldest == null ? "" : ` (oldest cached: ${new Date(page.oldest).toLocaleDateString()})`;
+        const source = page.local ? "cached mail only" + oldest : "Gmail";
+        if (page.pending) return account + " · searching…";
+        if (page.failed) return account + " · incomplete, search failed";
+        return account + " · " + source + (page.next != null ? " · more matches possible" : "");
+      });
+      const summary = !details.length
+        ? "No accounts in this view"
+        : !pages.length
+          ? previewPending
+            ? "Searching cached mail…"
+            : previewFailed
+              ? "Cached search failed"
+              : "Cached preview only"
+          : busy
+            ? "Searching…"
+            : incomplete
+              ? "Partial results"
+              : "Search complete";
+      return {
+        busy,
+        incomplete,
+        details: [summary, ...details].join(" · "),
+        action: busy
+          ? ""
+          : failed && more
+            ? "Retry and load older matches"
+            : failed
+              ? "Retry failed searches"
+              : more
+                ? "Load older matches"
+                : "",
+      };
+    },
+
+    async moreMatches() {
+      if (!mail.search || mail.searchStatus().busy) return;
+      const accounts = searchScope().filter((account) => {
+        const page = coverage.get(account);
+        return page?.failed || page?.next != null;
+      });
+      if (accounts.length) await searchAccounts(mail.search, ++loadSeq, accounts);
     },
 
     /**
@@ -333,7 +486,7 @@ export function createMailCore(
     },
 
     loadMessages(account: string, id: string) {
-      const key = `${account} ${id}`;
+      const key = rowKey({ account, id });
       const cached = nearby.get(key);
       if (cached) {
         nearby.delete(key);
@@ -359,7 +512,7 @@ export function createMailCore(
      */
     async openChanged(ignoreDrafts = false) {
       const id = mail.selected;
-      const t = mail.threads.find((x) => x.id === id);
+      const t = mail.byKey(id);
       if (!id || !t) return false;
       const key = (list: Message[]) =>
         list
@@ -367,7 +520,7 @@ export function createMailCore(
           .map((m) => `${m.id}${m.draft ? "*" : ""}`)
           .join(" ");
       try {
-        const fresh = await mail.loadMessages(t.account, id);
+        const fresh = await mail.loadMessages(t.account, t.id);
         return mail.selected === id && key(fresh) !== key(mail.messages);
       } catch {
         return false;
@@ -375,8 +528,8 @@ export function createMailCore(
     },
 
     prefetchAround(id: string) {
-      const i = mail.threads.findIndex((t) => t.id === id);
-      if (i < 0 || mail.mailbox === "SCHEDULED") return;
+      const i = mail.threads.findIndex((t) => rowKey(t) === id);
+      if (i < 0 || mail.inMailbox("SCHEDULED")) return;
       for (const t of [mail.threads[i + 1], mail.threads[i - 1]])
         if (t) mail.loadMessages(t.account, t.id).catch(() => {});
     },
@@ -386,15 +539,16 @@ export function createMailCore(
      * and the thread is marked read. False when another thread was opened meanwhile; throws if loading failed.
      */
     async openThread(id: string, show: (messages: Message[]) => void = () => {}) {
+      const thread = mail.byKey(id);
+      if (!thread || mail.inMailbox("SCHEDULED")) return false;
       if (mail.selected !== id) mail.messages = [];
       mail.selected = id;
       emit({ type: "threads" });
-      const thread = mail.threads.find((t) => t.id === id);
       // Into a local first: if the user opened another email meanwhile, this late answer must not replace `messages`,
       // which Reply and Forward read.
       let loaded: Message[];
       try {
-        loaded = await mail.loadMessages(thread?.account ?? mail.defaultAccount(), id);
+        loaded = await mail.loadMessages(thread.account, thread.id);
       } catch (e) {
         if (mail.selected === id) throw e;
         return false;
@@ -403,7 +557,7 @@ export function createMailCore(
       mail.messages = loaded;
       show(loaded);
       mail.prefetchAround(id);
-      if (thread?.unread && settings.general.markReadOnOpen) {
+      if (thread.unread && settings.general.markReadOnOpen) {
         mail.keptUnread.add(id);
         void mail.modify(thread, [], ["UNREAD"]);
       }
@@ -438,13 +592,14 @@ export function createMailCore(
     },
 
     /** Changes that differ per thread (a move into a label whose id differs by account), undone together. */
-    undoableChanges(changes: Change[], trash = false) {
-      undoStack.push(
-        changes.map(({ t, add, remove }) => {
+    undoableChanges(changes: Change[], trash = false, restoreRows = true) {
+      undoStack.push({
+        view: restoreRows ? viewKey() : null,
+        changes: changes.map(({ t, add, remove }) => {
           const labels = t.labels.split(" ");
           return { t, add: add.filter((l) => !labels.includes(l)), remove: remove.filter((l) => labels.includes(l)) };
         }),
-      );
+      });
       if (undoStack.length > 50) undoStack.shift();
       return mail.applyChanges(changes, trash);
     },
@@ -454,13 +609,21 @@ export function createMailCore(
       const last = undoStack.pop();
       if (!last) return null;
       // The rows come back at once, and in search results too, which a refresh doesn't reload.
-      const shown = new Set(mail.threads.map((t) => `${t.account} ${t.id}`));
-      const missing = last.map((u) => u.t).filter((t) => !shown.has(`${t.account} ${t.id}`));
-      if (missing.length) mail.threads = mail.sortForInbox([...mail.threads, ...missing].sort((a, b) => b.date - a.date));
-      // The backend's mail-changed refresh puts the threads back in the list.
-      return mail.applyChanges(
-        last.filter((u) => u.add.length || u.remove.length).map((u) => ({ t: u.t, add: u.remove, remove: u.add })),
+      const sameView = last.view === viewKey();
+      if (sameView) {
+        const shown = new Set(mail.threads.map(rowKey));
+        const missing = last.changes.map((u) => u.t).filter((t) => !shown.has(rowKey(t)));
+        if (missing.length)
+          mail.threads = mail.sortForInbox([...mail.threads, ...missing].sort((a, b) => b.date - a.date));
+      }
+      const undone = mail.applyChanges(
+        last.changes
+          .filter((u) => u.add.length || u.remove.length)
+          .map((u) => ({ t: u.t, add: u.remove, remove: u.add })),
       );
+      // Elsewhere, a refresh leaves search results alone, so run the query on screen again.
+      if (!sameView && mail.search) void undone.then(() => mail.loadThreads()).catch(() => {});
+      return undone;
     },
 
     /** Label changes for several threads: one `modify_many` (Gmail's batch call) per account and change. */
@@ -468,7 +631,9 @@ export function createMailCore(
       const groups = new Map<string, Change[]>();
       for (const c of changes) {
         const key = JSON.stringify([c.t.account, c.add, c.remove]);
-        groups.set(key, [...(groups.get(key) ?? []), c]);
+        const group = groups.get(key);
+        if (group) group.push(c);
+        else groups.set(key, [c]);
       }
       return Promise.all(
         [...groups.values()].map(async (group) => {
@@ -493,7 +658,7 @@ export function createMailCore(
         if (ids) ids.push(t.id);
         else byAccount.set(t.account, [t.id]);
       }
-      const keys = list.map((t) => `${t.account} ${t.id}`);
+      const keys = list.map(rowKey);
       keys.forEach((k) => deleting.add(k));
       const results = await Promise.allSettled(
         [...byAccount].map(([account, ids]) => invoke("delete_forever", { account, ids })),
@@ -529,43 +694,47 @@ export function createMailCore(
 
     openMailbox(id: string | null) {
       // Answers still on their way for the last list or search mustn't land in this one.
-      loadSeq++;
       mail.mailbox = id;
       mail.keptUnread.clear();
-      mail.search = null;
+      mail.beginSearch(null);
       mail.refresh();
     },
   };
 
-  /**
-   * Gmail search, one request per account at once: each account's results join the list as they arrive, rather than
-   * waiting for the slowest account. Rejects with the first error once all have answered, so the results that did
-   * arrive stay.
-   */
-  async function searchAccounts(query: string, seq: number) {
-    const inView = mail.scope ?? mail.accounts.filter((a) => accountSettings(a).unified !== false);
-    let pending = inView.length;
+  async function searchAccounts(query: string, seq: number, accounts: string[]) {
     const errors: unknown[] = [];
+    for (const account of accounts) coverage.get(account)!.pending = true;
+    emit({ type: "threads" });
+    const current = (account: string) => seq === loadSeq && mail.search === query && searchScope().includes(account);
     await Promise.all(
-      inView.map(async (account) => {
+      accounts.map(async (account) => {
+        if (!current(account)) return;
+        const page = coverage.get(account)!;
         try {
-          const found = await invoke<Thread[]>("search", { query, accounts: [account] });
-          if (seq !== loadSeq) return;
-          const ids = new Set(found.map((t) => t.id));
-          const merged = [...mail.threads.filter((t) => t.account !== account || !ids.has(t.id)), ...found];
-          mail.threads = mail.sortForInbox(merged.sort((a, b) => b.date - a.date));
+          const { rows, next, local, oldest } = await invoke<SearchPage>("search_page", {
+            query,
+            account,
+            cursor: page.next,
+          });
+          if (!current(account)) return;
+          coverage.set(account, { next, local, oldest });
+          const merged = new Map(mail.threads.map((t) => [rowKey(t), t]));
+          for (const t of rows) merged.set(rowKey(t), t);
+          mail.threads = [...merged.values()].sort((a, b) => b.date - a.date);
         } catch (e) {
+          if (!current(account)) return;
+          page.failed = true;
           errors.push(e);
         } finally {
-          pending--;
-          if (seq === loadSeq) {
+          page.pending = false;
+          if (current(account)) {
             emit({ type: "threads" });
-            if (pending) emit({ type: "searching", query });
+            if (mail.searchStatus().busy) emit({ type: "searching", query });
           }
         }
       }),
     );
-    if (errors.length) throw errors[0];
+    if (seq === loadSeq && errors.length) throw errors[0];
   }
 
   void listen("mail-changed", () => mail.refresh());
@@ -578,7 +747,11 @@ export function createMailCore(
  * Moving threads into a mailbox: into `target`'s label (looked up per account, since ids differ; "ARCHIVE" is none)
  * and out of the folders they're in. Threads whose account lacks the label are left out.
  */
-export function moveChanges(list: Thread[], target: string, labelId: (account: string) => string | undefined = () => target) {
+export function moveChanges(
+  list: Thread[],
+  target: string,
+  labelId: (account: string) => string | undefined = () => target,
+) {
   return list.flatMap((t): Change[] => {
     const id = target === "ARCHIVE" ? null : labelId(t.account);
     if (id === undefined) return [];

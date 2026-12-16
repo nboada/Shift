@@ -33,7 +33,6 @@ pub struct Config {
 pub type Session = async_imap::Session<TlsStream<TcpStream>>;
 
 /// Newest messages fetched per folder the first time it syncs.
-// shortcut: older mail isn't reachable on IMAP accounts (no `load_more`), add a backwards page fetch when asked for.
 const WINDOW: usize = 200;
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -456,6 +455,108 @@ pub async fn delete_folder(s: &mut Session, a: &Account, label: &str) -> Result<
     rebuild(&mut c, &moved)
 }
 
+async fn fetch_chunk(
+    s: &mut Session,
+    a: &Account,
+    folder: &str,
+    validity: u32,
+    chunk: &[u32],
+) -> Result<BTreeSet<String>> {
+    let fetched: Vec<Fetch> = s
+        .uid_fetch(uid_set(chunk), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+        .await?
+        .try_collect()
+        .await?;
+    let mut missing: HashSet<_> = chunk.iter().copied().collect();
+    let mut touched = BTreeSet::new();
+    let mut c = a.db();
+    let tx = c.transaction()?;
+    for m in &fetched {
+        let (Some(uid), Some(raw)) = (m.uid, m.body()) else {
+            continue;
+        };
+        if !missing.remove(&uid) {
+            continue;
+        }
+        let date = m.internal_date().map(|d| d.timestamp_millis());
+        let key = format!("{folder}/{validity}/{uid}");
+        touched.insert(store(&tx, folder, uid, &flag_text(m), raw, date, &key)?);
+    }
+    anyhow::ensure!(
+        missing.is_empty(),
+        "Incomplete IMAP fetch for {folder}. Retry this page."
+    );
+    tx.commit()?;
+    Ok(touched)
+}
+
+fn older_uids(
+    mut available: Vec<u32>,
+    known: &HashMap<u32, (String, String)>,
+    next: u32,
+    limit: usize,
+) -> (Vec<u32>, bool) {
+    available.retain(|u| *u > 0 && *u < next && !known.contains_key(u));
+    available.sort_unstable_by(|a, b| b.cmp(a));
+    let more = available.len() > limit;
+    available.truncate(limit);
+    (available, more)
+}
+
+pub async fn older(
+    s: &mut Session,
+    a: &Account,
+    label: Option<&str>,
+    archive: bool,
+) -> Result<(usize, bool)> {
+    const PAGE: usize = 50;
+    let folders = {
+        let c = a.db();
+        let mut st = c.prepare("SELECT name, validity, next FROM imap_folders
+            WHERE (label = ?1 OR ((?1 IS NULL OR ?1 IN ('UNREAD', 'STARRED')) AND label NOT IN ('SPAM', 'TRASH')))
+            AND (NOT ?2 OR label NOT IN ('INBOX','DRAFT')) ORDER BY name")?;
+        st.query_map(params![label, archive], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u32>(1)?,
+                r.get::<_, u32>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut added = 0;
+    for (folder, validity, next) in folders {
+        if added == PAGE {
+            return Ok((added, true));
+        }
+        let mb = s.select(&folder).await?;
+        anyhow::ensure!(
+            next > 0 && validity != 0 && mb.uid_validity == Some(validity),
+            "Sync {folder} before loading older mail"
+        );
+        if next == 1 {
+            continue;
+        }
+        // A moved message can have a UID far outside the cached window. Fill gaps too.
+        let available = s.uid_search(format!("UID 1:{}", next - 1)).await?;
+        let (uids, more) = older_uids(
+            available.into_iter().collect(),
+            &known_uids(&a.db(), &folder)?,
+            next,
+            PAGE - added,
+        );
+        for chunk in uids.chunks(25) {
+            let touched = fetch_chunk(s, a, &folder, validity, chunk).await?;
+            rebuild(&mut a.db(), &touched)?;
+            added += touched.len();
+        }
+        if more {
+            return Ok((added, true));
+        }
+    }
+    Ok((added, false))
+}
+
 async fn sync_folder(
     s: &mut Session,
     a: &Account,
@@ -533,25 +634,7 @@ async fn sync_folder(
     };
     new.sort_unstable();
     for chunk in new.chunks(25) {
-        let set = chunk
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let fetched: Vec<Fetch> = s
-            .uid_fetch(set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
-            .await?
-            .try_collect()
-            .await?;
-        let c = a.db();
-        for m in &fetched {
-            let (Some(uid), Some(raw)) = (m.uid, m.body()) else {
-                continue;
-            };
-            let date = m.internal_date().map(|d| d.timestamp_millis());
-            let key = format!("{}/{validity}/{uid}", f.name);
-            touched.insert(store(&c, &f.name, uid, &flag_text(m), raw, date, &key)?);
-        }
+        touched.extend(fetch_chunk(s, a, &f.name, validity, chunk).await?);
     }
     // Copies moved here by `apply` now have their real UIDs.
     {
@@ -1329,6 +1412,21 @@ mod tests {
             anyhow::Error::new(Error::No("Login refused".into())).context("Couldn't sign in");
         assert!(is_transient(&lost));
         assert!(!is_transient(&refused));
+    }
+
+    #[test]
+    fn older_page_fills_gaps_beyond_the_initial_window_without_taking_new_mail() {
+        let mut known: HashMap<_, _> = (3..=202)
+            .map(|uid| (uid, (String::new(), String::new())))
+            .collect();
+        assert_eq!(known.len(), WINDOW);
+        let available: Vec<_> = (1..=203).collect();
+        assert_eq!(
+            older_uids(available.clone(), &known, 203, 1),
+            (vec![2], true)
+        );
+        known.insert(1, Default::default());
+        assert_eq!(older_uids(available, &known, 203, 50), (vec![2], false));
     }
 
     #[test]

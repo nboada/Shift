@@ -778,25 +778,21 @@ impl<R: Runtime> Shift<R> {
         let label = p.label.as_deref().unwrap_or("INBOX");
         let limit = p.limit.unwrap_or(DEFAULT_ROWS).min(MAX_ROWS);
         let unread_only = p.unread_only == Some(true);
-        // Filtering unread happens after the fetch, so it has to look past the first `limit` rows.
-        // shortcut: unread rows beyond the newest 1000 aren't found, filter in SQL if a mailbox that large needs them.
-        let fetch = if unread_only { 1000 } else { limit };
         let s = self.app.state::<State>();
         let known = std::cell::Cell::new(false);
-        let rows = crate::merged_threads(&s, p.accounts.as_deref(), fetch, |c| {
+        let rows = crate::merged_threads(&s, p.accounts.as_deref(), limit, |c| {
             let labels = db::labels(c)?;
             let Some(found) = find_label(&labels, label) else {
                 return Ok(Vec::new());
             };
             known.set(true);
-            db::threads_up_to(c, Some(&found.id), fetch)
+            db::filtered_threads(c, Some(&found.id), limit, unread_only)
         })
         .map_err(tool_err)?;
         if !known.get() {
             return Err(tool_err(format!("No label \"{label}\" in these accounts")));
         }
-        let rows = rows.into_iter().filter(|t| !unread_only || t.unread);
-        json(&self.thread_rows(rows.take(limit as usize))?)
+        json(&self.thread_rows(rows.into_iter())?)
     }
 
     #[tool(
@@ -930,7 +926,7 @@ impl<R: Runtime> Shift<R> {
             .draft(&p.account, &p.email, None)
             .await
             .map_err(tool_err)?;
-        let id = self.save(&p.account, draft, None).await?;
+        let (id, _) = self.save(&p.account, draft, None).await?;
         json(&serde_json::json!({ "draft_id": id }))
     }
 
@@ -946,7 +942,7 @@ impl<R: Runtime> Shift<R> {
             .draft(&p.account, &p.email, Some(&p.draft_id))
             .await
             .map_err(tool_err)?;
-        let id = self.save(&p.account, draft, Some(p.draft_id)).await?;
+        let (id, _) = self.save(&p.account, draft, Some(p.draft_id)).await?;
         json(&serde_json::json!({ "draft_id": id }))
     }
 
@@ -1190,7 +1186,7 @@ impl<R: Runtime> Shift<R> {
         account: &str,
         draft: crate::Draft,
         draft_id: Option<String>,
-    ) -> Result<String, ErrorData> {
+    ) -> Result<(String, Option<String>), ErrorData> {
         crate::save_draft(self.app.state::<State>(), account.into(), draft, draft_id)
             .await
             .map_err(|e| tool_err(e.0))
@@ -1217,7 +1213,7 @@ impl<R: Runtime> Shift<R> {
             .split('\n')
             .map(|l| format!("<p>{}</p>", escape_html(l)))
             .collect();
-        let ui = serde_json::json!({
+        let mut ui = serde_json::json!({
             "fields": {
                 "to": draft.to,
                 "cc": draft.cc,
@@ -1231,7 +1227,8 @@ impl<R: Runtime> Shift<R> {
             },
         });
         let json_draft = serde_json::to_value(&draft).map_err(tool_err)?;
-        let draft_id = self.save(account, draft, draft_id).await?;
+        let (draft_id, thread) = self.save(account, draft, draft_id).await?;
+        ui["thread"] = thread.into();
         // The save can take a while; the Undo window still counts from when it's scheduled.
         let at = at.max(send_at(
             &settings::load(&self.app.state::<State>().dir),
@@ -2027,6 +2024,49 @@ mod tests {
             err.message,
             "This draft has attachments; send it from Shift"
         );
+    }
+
+    #[test]
+    fn mark_all_read_changes_only_the_accounts_gmail_accepted() {
+        let account = |email: &str| {
+            let a = crate::Account::new(
+                email.into(),
+                db::open(std::path::Path::new(":memory:")).unwrap(),
+            );
+            *a.token.try_lock().unwrap() = Some(crate::auth::Token {
+                access: "t".into(),
+                expires: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+            });
+            db::set_meta(&a.db(), "inbox_unread_extra", "3").unwrap();
+            a
+        };
+        let (offline, online) = (account("a@x.test"), account("b@x.test"));
+        let app = app_with(vec![offline.clone(), online.clone()], false);
+        let s = app.state::<State>();
+        tauri::async_runtime::block_on(async {
+            // The first account's listing is refused; nothing is cached, so the unread mail is all beyond the cache.
+            let fake = crate::fake_gmail::start(|req, earlier| {
+                if earlier.is_empty() {
+                    (400, "{}".into())
+                } else if req.path.contains("batchModify") {
+                    (200, "{}".into())
+                } else {
+                    (200, r#"{"messages":[{"id":"m1"}]}"#.into())
+                }
+            });
+            assert!(
+                crate::mark_account_read(&s, &offline, Some("INBOX"))
+                    .await
+                    .is_err()
+            );
+            crate::mark_account_read(&s, &online, Some("INBOX"))
+                .await
+                .unwrap();
+            drop(fake);
+        });
+        let extra = |a: &crate::Account| db::get_meta(&a.db(), "inbox_unread_extra").unwrap();
+        assert_eq!(extra(&offline).as_deref(), Some("3"));
+        assert_eq!(extra(&online), None);
     }
 
     /// A Gmail account whose cache holds draft message `cached` in t1, while Gmail's draft d1 is `fresh` and a refetch

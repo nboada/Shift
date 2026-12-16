@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS attachments (
   PRIMARY KEY (message_id, idx)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS scheduled (
   id INTEGER PRIMARY KEY AUTOINCREMENT, draft_id TEXT, send_at INTEGER NOT NULL, draft TEXT NOT NULL, ui TEXT NOT NULL,
-  sending INTEGER NOT NULL DEFAULT 0, error TEXT);
+  sending INTEGER NOT NULL DEFAULT 0, error TEXT, server INTEGER);
 CREATE TABLE IF NOT EXISTS pending_ops (
   seq INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, add_labels TEXT NOT NULL, remove_labels TEXT NOT NULL,
   trash INTEGER NOT NULL);
@@ -50,10 +50,14 @@ CREATE INDEX IF NOT EXISTS imap_uids_id ON imap_uids(id);
 CREATE TABLE IF NOT EXISTS imap_refs (
   ref TEXT NOT NULL, id TEXT NOT NULL REFERENCES imap_messages(id) ON DELETE CASCADE, PRIMARY KEY (ref, id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS imap_refs_id ON imap_refs(id);
+CREATE TABLE IF NOT EXISTS arrivals (
+  message TEXT PRIMARY KEY, thread TEXT NOT NULL, snippet TEXT,
+  notify INTEGER NOT NULL DEFAULT 1, classify INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS arrivals_thread ON arrivals(thread);
 ";
 
 /// Schema version, kept in `PRAGMA user_version`. Bump it and add an `if version < N` step to `open` for each change.
-const VERSION: i64 = 9;
+const VERSION: i64 = 10;
 
 pub fn open(path: &std::path::Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
@@ -140,6 +144,9 @@ pub fn open(path: &std::path::Path) -> Result<Connection> {
             [crate::now_ms() - 30 * 86_400_000],
         )?;
     }
+    if version < 10 {
+        add_column(&tx, "scheduled", "server INTEGER")?;
+    }
     tx.execute_batch(&format!("PRAGMA user_version = {VERSION}"))?;
     tx.commit()?;
     // A send claimed when Shift quit or crashed never finished from this side: let it go out again. A draft-backed
@@ -217,18 +224,59 @@ pub struct ScheduledRow {
     pub error: Option<String>,
 }
 
+pub fn ensure_unscheduled(conn: &Connection, draft_id: Option<&str>) -> Result<()> {
+    if let Some(id) = draft_id {
+        let scheduled: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scheduled WHERE draft_id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(
+            !scheduled,
+            "That email is already scheduled. Cancel it from Shift's Scheduled list first"
+        );
+    }
+    Ok(())
+}
+
+/// Before version 10 Shift didn't record which jobs it registered with the Worker.
+pub fn schedule_target(conn: &Connection, id: i64) -> Result<(Option<String>, Option<bool>)> {
+    let row: Option<(Option<String>, Option<bool>, bool)> = conn
+        .query_row(
+            "SELECT draft_id, server, sending FROM scheduled WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((draft, server, sending)) = row else {
+        anyhow::bail!("This email is no longer scheduled");
+    };
+    anyhow::ensure!(!sending, "It's already being sent");
+    Ok((draft, server))
+}
+
 pub fn add_scheduled(
     conn: &Connection,
     draft_id: Option<&str>,
     send_at: i64,
     draft: &serde_json::Value,
     ui: &serde_json::Value,
+    server: bool,
 ) -> Result<i64> {
+    ensure_unscheduled(conn, draft_id)?;
     conn.execute(
-        "INSERT INTO scheduled (draft_id, send_at, draft, ui) VALUES (?1, ?2, ?3, ?4)",
-        params![draft_id, send_at, draft.to_string(), ui.to_string()],
+        "INSERT INTO scheduled (draft_id, send_at, draft, ui, server) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![draft_id, send_at, draft.to_string(), ui.to_string(), server],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Records that the Worker no longer holds a job for these drafts.
+pub fn unregister_scheduled(conn: &Connection, draft_ids: &[String]) -> Result<()> {
+    for id in draft_ids {
+        conn.execute("UPDATE scheduled SET server = 0 WHERE draft_id = ?1", [id])?;
+    }
+    Ok(())
 }
 
 /// Claims scheduled row `id` for sending if it is still due and nobody else holds it. Once claimed, `reschedule`
@@ -300,11 +348,11 @@ pub fn take_scheduled(conn: &mut Connection, id: i64) -> Result<serde_json::Valu
 
 /// Moves a scheduled email to a new time, or with `None` drops the schedule (the Gmail draft stays).
 /// New send time, or `None` to cancel. Refused once the email is being sent (`claim`).
-pub fn reschedule(conn: &Connection, id: i64, send_at: Option<i64>) -> Result<()> {
+pub fn reschedule(conn: &Connection, id: i64, send_at: Option<i64>, server: bool) -> Result<()> {
     let changed = match send_at {
         Some(t) => conn.execute(
-            "UPDATE scheduled SET send_at = ?2, error = NULL WHERE id = ?1 AND sending = 0",
-            params![id, t],
+            "UPDATE scheduled SET send_at = ?2, server = ?3, error = NULL WHERE id = ?1 AND sending = 0",
+            params![id, t, server],
         )?,
         None => conn.execute("DELETE FROM scheduled WHERE id = ?1 AND sending = 0", [id])?,
     };
@@ -406,7 +454,7 @@ pub fn set_meta(conn: &Connection, k: &str, v: &str) -> Result<()> {
 }
 
 pub fn wipe(conn: &Connection) -> Result<()> {
-    conn.execute_batch("DELETE FROM messages; DELETE FROM thread_labels; DELETE FROM threads; DELETE FROM labels; DELETE FROM meta; DELETE FROM ai_labels; DELETE FROM imap_uids; DELETE FROM imap_refs; DELETE FROM imap_messages; DELETE FROM imap_folders;")?;
+    conn.execute_batch("DELETE FROM arrivals; DELETE FROM messages; DELETE FROM thread_labels; DELETE FROM threads; DELETE FROM labels; DELETE FROM meta; DELETE FROM ai_labels; DELETE FROM imap_uids; DELETE FROM imap_refs; DELETE FROM imap_messages; DELETE FROM imap_folders;")?;
     Ok(())
 }
 
@@ -526,8 +574,61 @@ pub fn upsert_thread(conn: &mut Connection, t: &gmail::Thread, full: bool) -> Re
         let list = |j: &str| serde_json::from_str::<Vec<String>>(j).unwrap_or_default();
         apply_labels(&tx, &t.id, &list(&add), &list(&remove))?;
     }
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM arrivals WHERE thread = ?1)",
+        [&t.id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        for m in &t.messages {
+            let has = |label: &str| m.label_ids.iter().any(|l| l == label);
+            if has("INBOX") && !binned(m) && !has("DRAFT") {
+                tx.execute(
+                    "UPDATE arrivals SET snippet = ?2, notify = notify AND ?3 WHERE message = ?1",
+                    params![m.id, m.snippet, has("UNREAD")],
+                )?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM arrivals WHERE thread = ?1 AND snippet IS NULL
+            AND message IN (SELECT id FROM messages WHERE thread_id = ?1)",
+            [&t.id],
+        )?;
+        // This copy may be older than the history record: a message it lacks is retried, not dropped.
+        tx.execute(
+            "UPDATE arrivals SET snippet = NULL WHERE thread = ?1
+            AND message NOT IN (SELECT id FROM messages WHERE thread_id = ?1)",
+            [&t.id],
+        )?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+/// Drops arrivals still missing after a fetch that started after they were recorded: those messages are gone.
+pub fn drop_missing_arrivals(conn: &Connection, thread: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM arrivals WHERE thread = ?1 AND snippet IS NULL",
+        [thread],
+    )?;
+    Ok(())
+}
+
+/// The `backfill` queue, plus threads with an arrival a fetch still has to find.
+pub fn backfill_queue(conn: &Connection) -> Result<Vec<String>> {
+    let mut queue: Vec<String> = get_meta(conn, "backfill")?
+        .map(|j| serde_json::from_str(&j))
+        .transpose()?
+        .unwrap_or_default();
+    let listed: std::collections::HashSet<String> = queue.iter().cloned().collect();
+    let mut st =
+        conn.prepare_cached("SELECT DISTINCT thread FROM arrivals WHERE snippet IS NULL")?;
+    for id in st.query_map([], |r| r.get::<_, String>(0))? {
+        let id = id?;
+        if !listed.contains(&id) {
+            queue.push(id);
+        }
+    }
+    Ok(queue)
 }
 
 /// Every cached thread carrying `label`, whatever else it carries (unlike `threads`, which hides Trash/Spam elsewhere).
@@ -568,6 +669,7 @@ pub fn forget_binned(conn: &mut Connection, ids: &[String], label: &str, demo: b
 }
 
 pub fn delete_thread(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute("DELETE FROM arrivals WHERE thread = ?1", [id])?;
     conn.execute("DELETE FROM threads WHERE id = ?1", [id])?;
     Ok(())
 }
@@ -672,6 +774,9 @@ pub fn mark_read(conn: &mut Connection, label: Option<&str>) -> Result<Vec<Strin
             "DELETE FROM thread_labels WHERE label_id = 'UNREAD' AND thread_id = ?1",
             [id],
         )?;
+    }
+    if matches!(label, None | Some("INBOX")) {
+        delete_meta(&tx, "inbox_unread_extra")?;
     }
     tx.commit()?;
     Ok(ids)
@@ -826,6 +931,20 @@ pub fn threads(conn: &Connection, label: Option<&str>) -> Result<Vec<ThreadRow>>
 }
 
 pub fn threads_up_to(conn: &Connection, label: Option<&str>, limit: u32) -> Result<Vec<ThreadRow>> {
+    filtered_threads(conn, label, limit, false)
+}
+
+pub fn filtered_threads(
+    conn: &Connection,
+    label: Option<&str>,
+    limit: u32,
+    unread_only: bool,
+) -> Result<Vec<ThreadRow>> {
+    let unread = if unread_only {
+        "AND EXISTS(SELECT 1 FROM thread_labels u WHERE u.thread_id = t.id AND u.label_id = 'UNREAD')"
+    } else {
+        ""
+    };
     let small =
         match label {
             Some(l) if l != "ARCHIVE" => conn.query_row(
@@ -839,11 +958,11 @@ pub fn threads_up_to(conn: &Connection, label: Option<&str>, limit: u32) -> Resu
         format!(
             "SELECT {THREAD_COLS} FROM thread_labels l JOIN threads t ON t.id = l.thread_id
              WHERE l.label_id = ?1 AND (?1 IN ('TRASH', 'SPAM') OR t.live = 1)
-             ORDER BY t.date DESC, t.id LIMIT ?2"
+             {unread} ORDER BY t.date DESC, t.id LIMIT ?2"
         )
     } else {
         format!(
-            "SELECT {THREAD_COLS} FROM threads t WHERE {LISTED} ORDER BY t.date DESC, t.id LIMIT ?2"
+            "SELECT {THREAD_COLS} FROM threads t WHERE {LISTED} {unread} ORDER BY t.date DESC, t.id LIMIT ?2"
         )
     };
     let mut st = conn.prepare_cached(&sql)?;
@@ -873,6 +992,102 @@ pub struct NewMail {
     /// False for Gmail's Promotions/Social/Updates/Forums tabs.
     pub primary: bool,
     pub code: Option<String>,
+}
+
+pub fn record_history(conn: &mut Connection, h: &gmail::History, classify: bool) -> Result<()> {
+    let tx = conn.transaction()?;
+    if !h.threads.is_empty() {
+        let mut queue = h.threads.clone();
+        let old: Vec<String> = get_meta(&tx, "backfill")?
+            .map(|j| serde_json::from_str(&j))
+            .transpose()?
+            .unwrap_or_default();
+        let newest: std::collections::HashSet<_> = h.threads.iter().collect();
+        queue.extend(old.into_iter().filter(|id| !newest.contains(id)));
+        set_meta(&tx, "backfill", &serde_json::to_string(&queue)?)?;
+        for (message, thread) in &h.arrivals {
+            tx.execute(
+                "INSERT OR IGNORE INTO arrivals(message, thread, classify) VALUES (?1, ?2, ?3)",
+                params![message, thread, classify],
+            )?;
+        }
+    }
+    set_meta(&tx, "history_id", &h.id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub enum Delivery {
+    Notify,
+    Classify,
+}
+
+impl Delivery {
+    fn column(self) -> &'static str {
+        match self {
+            Self::Notify => "notify",
+            Self::Classify => "classify",
+        }
+    }
+}
+
+pub fn ready_mail(conn: &Connection, delivery: Delivery) -> Result<Vec<(String, NewMail)>> {
+    let mut st = conn.prepare(&format!("SELECT a.message, t.id, m.sender, m.subject, a.snippet, m.date,
+        NOT EXISTS (SELECT 1 FROM thread_labels x WHERE x.thread_id=t.id AND x.label_id IN
+            ('CATEGORY_PROMOTIONS','CATEGORY_SOCIAL','CATEGORY_UPDATES','CATEGORY_FORUMS')),
+        CASE WHEN m.date=t.date THEN t.code END
+        FROM arrivals a JOIN messages m ON m.id=a.message JOIN threads t ON t.id=a.thread
+        WHERE a.snippet IS NOT NULL AND a.{} AND t.live
+        AND EXISTS (SELECT 1 FROM thread_labels x WHERE x.thread_id=t.id AND x.label_id='INBOX')
+        AND (?1 OR EXISTS (SELECT 1 FROM thread_labels x WHERE x.thread_id=t.id AND x.label_id='UNREAD'))
+        ORDER BY m.date, a.message", delivery.column()))?;
+    let rows = st.query_map([matches!(delivery, Delivery::Classify)], |r| {
+        let date = r.get(5)?;
+        Ok((
+            r.get(0)?,
+            NewMail {
+                id: r.get(1)?,
+                sender: r.get(2)?,
+                subject: r.get(3)?,
+                snippet: r.get(4)?,
+                date,
+                primary: r.get(6)?,
+                code: r
+                    .get::<_, Option<String>>(7)?
+                    .filter(|_| crate::otp::fresh(date, crate::now_ms())),
+            },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Every fetched arrival still waiting on `delivery`, eligible or not. Finishing all of them keeps mail that was read
+/// or archived first from being announced when it's marked unread or moved back later.
+pub fn fetched_arrivals(conn: &Connection, delivery: Delivery) -> Result<Vec<String>> {
+    let mut st = conn.prepare(&format!(
+        "SELECT message FROM arrivals WHERE snippet IS NOT NULL AND {}",
+        delivery.column()
+    ))?;
+    let ids = st.query_map([], |r| r.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn finish_mail(conn: &mut Connection, delivery: Delivery, ids: &[String]) -> Result<()> {
+    let tx = conn.transaction()?;
+    let sql = format!(
+        "UPDATE arrivals SET {} = 0 WHERE message = ?1",
+        delivery.column()
+    );
+    for id in ids {
+        tx.execute(&sql, [id])?;
+    }
+    tx.execute(
+        "DELETE FROM arrivals WHERE snippet IS NOT NULL AND NOT (notify OR classify)",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Unread Inbox threads whose latest message is newer than `since` (ms), oldest first.
@@ -955,6 +1170,15 @@ fn like(word: &str) -> String {
 // shortcut: LIKE scans every cached thread (about 1 ms per 750 threads, measured); move to an FTS5 index if search
 // gets slow on a large cache, knowing FTS matches word prefixes where LIKE also matches mid-word.
 pub fn search_local(conn: &Connection, query: &str) -> Result<Vec<ThreadRow>> {
+    Ok(search_local_page(conn, query, 0)?.0)
+}
+
+pub fn search_local_page(
+    conn: &Connection,
+    query: &str,
+    offset: u32,
+) -> Result<(Vec<ThreadRow>, Option<String>)> {
+    const PAGE: usize = 100;
     let (mut clauses, mut args) = (Vec::new(), Vec::new());
     for token in query.split_whitespace() {
         let n = args.len() + 1;
@@ -972,17 +1196,21 @@ pub fn search_local(conn: &Connection, query: &str) -> Result<Vec<ThreadRow>> {
         }
     }
     if clauses.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let sql = format!(
         "SELECT {THREAD_COLS} FROM threads t WHERE {}
            AND t.live = 1
-         ORDER BY t.date DESC LIMIT 100",
-        clauses.join(" AND ")
+         ORDER BY t.date DESC, t.id LIMIT {} OFFSET {offset}",
+        clauses.join(" AND "),
+        PAGE + 1
     );
     let mut st = conn.prepare(&sql)?;
     let rows = st.query_map(rusqlite::params_from_iter(args.iter()), thread_row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut rows = rows.collect::<Result<Vec<_>, _>>()?;
+    let next = (rows.len() > PAGE).then(|| (u64::from(offset) + PAGE as u64).to_string());
+    rows.truncate(PAGE);
+    Ok((rows, next))
 }
 
 /// Raw From/To/Cc header values from recent messages mentioning `query`, for contact autocomplete.
@@ -1357,21 +1585,51 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_drafts_are_locked_until_cancelled() {
+        let mut c = open(std::path::Path::new(":memory:")).unwrap();
+        let d = serde_json::json!({});
+        let draft = Some("draft");
+        let id = add_scheduled(&c, draft, 100, &d, &d, false).unwrap();
+        assert_eq!(schedule_target(&c, id).unwrap().1, Some(false));
+        assert!(ensure_unscheduled(&c, draft).is_err());
+        assert!(add_scheduled(&c, draft, 200, &d, &d, true).is_err());
+        reschedule(&c, id, Some(300), true).unwrap();
+        assert_eq!(schedule_target(&c, id).unwrap().1, Some(true));
+        assert!(claim(&c, id, 300).unwrap());
+        assert!(schedule_target(&c, id).is_err());
+        release(&c, id, "retry").unwrap();
+        take_scheduled(&mut c, id).unwrap();
+        assert!(schedule_target(&c, id).is_err());
+        ensure_unscheduled(&c, draft).unwrap();
+    }
+
+    #[test]
+    fn unregistering_touches_only_the_jobs_the_server_dropped() {
+        let c = open(std::path::Path::new(":memory:")).unwrap();
+        let v = serde_json::json!({});
+        let dropped = add_scheduled(&c, Some("d1"), 100, &v, &v, true).unwrap();
+        let kept = add_scheduled(&c, Some("d2"), 100, &v, &v, true).unwrap();
+        unregister_scheduled(&c, &["d1".into()]).unwrap();
+        let server = |id| schedule_target(&c, id).unwrap().1;
+        assert_eq!((server(dropped), server(kept)), (Some(false), Some(true)));
+    }
+
+    #[test]
     fn scheduled_due_and_reschedule() {
         let conn = open(std::path::Path::new(":memory:")).unwrap();
         let d = serde_json::json!({"to": "a@b.c", "attachments":[{"data":"YQ=="}]});
         let ui = serde_json::json!({});
-        let early = add_scheduled(&conn, Some("d1"), 100, &d, &ui).unwrap();
-        let late = add_scheduled(&conn, None, 300, &d, &ui).unwrap();
+        let early = add_scheduled(&conn, Some("d1"), 100, &d, &ui, false).unwrap();
+        let late = add_scheduled(&conn, None, 300, &d, &ui, false).unwrap();
         assert_eq!(scheduled(&conn, Some(200)).unwrap().len(), 1);
         assert_eq!(
             scheduled(&conn, None).unwrap()[0].draft,
             serde_json::json!({"to":"a@b.c"})
         );
         assert_eq!(scheduled(&conn, Some(200)).unwrap()[0].draft, d);
-        reschedule(&conn, late, Some(50)).unwrap();
+        reschedule(&conn, late, Some(50), false).unwrap();
         assert_eq!(scheduled(&conn, Some(200)).unwrap()[0].id, late);
-        reschedule(&conn, early, None).unwrap();
+        reschedule(&conn, early, None, false).unwrap();
         assert_eq!(scheduled(&conn, None).unwrap().len(), 1);
     }
 
@@ -1590,16 +1848,17 @@ mod tests {
         let mut c = Connection::open_in_memory().unwrap();
         c.execute_batch(SCHEMA).unwrap();
         let draft = serde_json::json!({ "attachments": [{ "name": "a.txt" }] });
-        let id = add_scheduled(&c, Some("d"), 100, &draft, &serde_json::json!({})).unwrap();
+        let id = add_scheduled(&c, Some("d"), 100, &draft, &serde_json::json!({}), false).unwrap();
         assert!(claim(&c, id, 100).unwrap());
         assert!(take_scheduled(&mut c, id).is_err(), "being sent");
         release(&c, id, "offline").unwrap();
         assert_eq!(take_scheduled(&mut c, id).unwrap()[0]["name"], "a.txt");
         assert!(scheduled(&c, None).unwrap().is_empty(), "off the schedule");
-        let next = add_scheduled(&c, Some("new"), 200, &draft, &serde_json::json!({})).unwrap();
+        let next =
+            add_scheduled(&c, Some("new"), 200, &draft, &serde_json::json!({}), false).unwrap();
         assert_ne!(id, next);
         assert!(take_scheduled(&mut c, id).is_err(), "already gone (sent)");
-        assert!(reschedule(&c, id, None).is_err());
+        assert!(reschedule(&c, id, None, false).is_err());
         assert_eq!(scheduled(&c, None).unwrap()[0].id, next);
     }
 
@@ -1622,12 +1881,12 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(SCHEMA).unwrap();
         let v = serde_json::json!({});
-        let id = add_scheduled(&c, Some("d"), 100, &v, &v).unwrap();
+        let id = add_scheduled(&c, Some("d"), 100, &v, &v, false).unwrap();
         assert!(!claim(&c, id, 50).unwrap(), "not due yet");
         assert!(claim(&c, id, 100).unwrap());
         assert!(!claim(&c, id, 100).unwrap(), "only one sender gets it");
         assert!(
-            reschedule(&c, id, None).is_err(),
+            reschedule(&c, id, None, false).is_err(),
             "cancel refused while sending"
         );
         assert!(scheduled(&c, None).unwrap()[0].sending);
@@ -1637,19 +1896,19 @@ mod tests {
             !row.sending && row.error.as_deref() == Some("Gmail API 400: invalid To"),
             "the Outbox shows why"
         );
-        reschedule(&c, id, Some(200)).unwrap();
+        reschedule(&c, id, Some(200), false).unwrap();
         assert_eq!(
             scheduled(&c, None).unwrap()[0].error,
             None,
             "a new time clears the old failure"
         );
-        reschedule(&c, id, None).unwrap();
+        reschedule(&c, id, None, false).unwrap();
         assert!(
             scheduled(&c, None).unwrap().is_empty(),
             "cancelled once released"
         );
         assert!(
-            reschedule(&c, id, None).is_err(),
+            reschedule(&c, id, None, false).is_err(),
             "Undo must not reopen a sent email"
         );
     }
@@ -1754,6 +2013,92 @@ mod tests {
         assert_eq!(id.as_deref(), Some("Label_7"));
         assert_eq!(threads(&c, id.as_deref()).unwrap().len(), 1);
         assert_eq!(label_id(&c, "Missing").unwrap(), None);
+    }
+
+    #[test]
+    fn an_older_copy_keeps_arrivals_for_a_retry() {
+        let mut c = open(std::path::Path::new(":memory:")).unwrap();
+        let history = gmail::History {
+            threads: vec!["t".into()],
+            new_mail: Vec::new(),
+            arrivals: vec![("t-m".into(), "t".into())],
+            id: "2".into(),
+        };
+        record_history(&mut c, &history, true).unwrap();
+        delete_meta(&c, "backfill").unwrap();
+        let fresh = thread("t", &["INBOX", "UNREAD"], "2");
+        let mut old = thread("t", &["INBOX"], "1");
+        old.messages[0].id = "earlier".into();
+        // Before the first fetch of the message, and again after it.
+        for _ in 0..2 {
+            upsert_thread(&mut c, &old, false).unwrap();
+            assert!(fetched_arrivals(&c, Delivery::Notify).unwrap().is_empty());
+            assert_eq!(backfill_queue(&c).unwrap(), ["t"]);
+            upsert_thread(&mut c, &fresh, false).unwrap();
+            assert_eq!(ready_mail(&c, Delivery::Notify).unwrap().len(), 1);
+            assert!(backfill_queue(&c).unwrap().is_empty());
+        }
+        // A current copy without it means it was deleted.
+        upsert_thread(&mut c, &old, false).unwrap();
+        drop_missing_arrivals(&c, "t").unwrap();
+        assert!(backfill_queue(&c).unwrap().is_empty());
+    }
+
+    #[test]
+    fn arrivals_survive_restart_and_are_delivered_once() {
+        let path = std::env::temp_dir().join(format!("shift-arrivals-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut c = open(&path).unwrap();
+        let history = gmail::History {
+            threads: vec!["a".into(), "b".into(), "read".into()],
+            new_mail: Vec::new(),
+            arrivals: ["a", "b", "read"]
+                .map(|t| (format!("{t}-m"), t.to_string()))
+                .to_vec(),
+            id: "2".into(),
+        };
+        record_history(&mut c, &history, true).unwrap();
+        drop(c);
+        let mut c = open(&path).unwrap();
+        // Same timestamp on all three; `b` isn't fetched yet, as after a failed fetch.
+        upsert_thread(&mut c, &thread("a", &["INBOX", "UNREAD"], "1"), false).unwrap();
+        upsert_thread(&mut c, &thread("read", &["INBOX", "UNREAD"], "1"), false).unwrap();
+        // Read before the notification pass got to it.
+        change_labels(&mut c, "read", &[], &["UNREAD".into()]).unwrap();
+        let ready = |c: &Connection| {
+            let mail = ready_mail(c, Delivery::Notify).unwrap();
+            mail.into_iter().map(|(_, m)| m.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ready(&c), ["a"]);
+        let done = fetched_arrivals(&c, Delivery::Notify).unwrap();
+        assert_eq!(done.len(), 2);
+        finish_mail(&mut c, Delivery::Notify, &done).unwrap();
+        upsert_thread(&mut c, &thread("b", &["INBOX", "UNREAD"], "1"), false).unwrap();
+        change_labels(&mut c, "read", &["UNREAD".into()], &[]).unwrap();
+        assert_eq!(ready(&c), ["b"]);
+        // Classification is tracked apart from notification.
+        assert_eq!(ready_mail(&c, Delivery::Classify).unwrap().len(), 3);
+        drop(c);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn unread_and_search_reach_past_the_first_thousand() {
+        let mut c = open(std::path::Path::new(":memory:")).unwrap();
+        upsert_thread(&mut c, &thread("old", &["INBOX", "UNREAD"], "1"), false).unwrap();
+        for i in 0..1000 {
+            upsert_thread(&mut c, &thread(&format!("t{i:04}"), &["INBOX"], "2"), false).unwrap();
+        }
+        for label in [None, Some("INBOX")] {
+            assert_eq!(filtered_threads(&c, label, 1, true).unwrap()[0].id, "old");
+        }
+        let (first, next) = search_local_page(&c, "subj", 0).unwrap();
+        assert_eq!(first[99].id, "t0099");
+        assert_eq!(next.as_deref(), Some("100"));
+        assert_eq!(search_local_page(&c, "subj", 100).unwrap().0[0].id, "t0100");
+        let (last, next) = search_local_page(&c, "subj", 1000).unwrap();
+        assert_eq!(last[0].id, "old");
+        assert_eq!(next, None);
     }
 
     #[test]

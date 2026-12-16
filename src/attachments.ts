@@ -82,3 +82,34 @@ export function attachmentButton(
     ${removable ? `<button type="button" class="attachment-remove" aria-label="Remove ${esc(name)}"><i class="ti ti-x"></i></button>` : ""}
   </span>`;
 }
+
+export type MissingFile = Omit<OutFile, "data"> & { account: string; message: string; idx: number };
+
+export function composeFilesHtml(files: OutFile[], missing: MissingFile[]) {
+  return (
+    files.map((f, i) => attachmentButton(fileIcon(f.mime, f.name), f.name, f.size, { i }, true)).join("") +
+    missing
+      .map(
+        (f, i) => `<span class="attachment" data-missing="${i}">
+      <button type="button" class="attachment-open" title="Retry ${esc(f.name)}"><i class="ti ti-refresh"></i>
+      <span class="attachment-name">Retry ${esc(f.name)}</span></button>
+      <button type="button" class="attachment-remove" aria-label="Remove ${esc(f.name)}"><i class="ti ti-x"></i></button>
+    </span>`,
+      )
+      .join("")
+  );
+}
+
+export function handleComposeFile(
+  target: Element,
+  compose: { removeFile(i: number): void; retryFile(i: number): unknown; removeMissing(i: number): void },
+) {
+  const chip = target.closest<HTMLElement>(".attachment");
+  if (!chip) return;
+  const remove = target.closest(".attachment-remove");
+  if (chip.dataset.missing !== undefined) {
+    const i = Number(chip.dataset.missing);
+    if (remove) compose.removeMissing(i);
+    else if (target.closest(".attachment-open")) void compose.retryFile(i);
+  } else if (remove) compose.removeFile(Number(chip.dataset.i));
+}
