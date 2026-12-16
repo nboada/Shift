@@ -250,7 +250,7 @@ function rowActions(t: Thread) {
   const button = (action: string, label: string, icon: string) =>
     `<button type="button" class="icon" data-row-action="${action}" data-tip="${esc(keyLabel(action) ? `${label} (${keyLabel(action)})` : label)}" aria-label="${label}">${iconHtml(icon)}</button>`;
   return `<span class="row-actions">${button("reply", "Reply", "arrow-bend-up-left")}${
-    t.labels.split(" ").includes("INBOX") ? button("archive", "Archive", "archive") : ""
+    t.labels.split(" ").includes("INBOX") ? button("archive", "Archive", "check") : ""
   }${button("trash", "Delete", "trash")}</span>`;
 }
 
@@ -907,7 +907,7 @@ function clearPicked() {
 }
 
 const PICK_ACTIONS: [action: string, label: string, icon: string][] = [
-  ["archive", "Archive", "archive"],
+  ["archive", "Archive", "check"],
   ["unread", "", ""],
   ["star", "Pin", "push-pin"],
   ["spam", "Spam", "warning-octagon"],
@@ -1406,7 +1406,7 @@ threadList.addEventListener("contextmenu", (e) => {
         },
         { id: "star", label: list.some((x) => !x.starred) ? "Pin" : "Unpin", icon: "push-pin", key: keyLabel("star") },
         "-",
-        { id: "archive", label: "Archive", icon: "archive", key: keyLabel("archive") },
+        { id: "archive", label: "Archive", icon: "check", key: keyLabel("archive") },
         { id: "spam", label: "Spam", icon: "warning-octagon", key: keyLabel("spam") },
         { id: "trash", label: "Delete", icon: "trash", key: keyLabel("trash"), danger: true },
       ],
@@ -1459,7 +1459,7 @@ threadList.addEventListener("contextmenu", (e) => {
     {
       id: "archive",
       label: "Archive",
-      icon: "archive",
+      icon: "check",
       key: keyLabel("archive"),
       disabled: !t.labels.split(" ").includes("INBOX"),
     },
@@ -2553,7 +2553,7 @@ function paletteCommands(): Command[] {
   const thread = mail.threads.find((t) => t.id === mail.selected);
   const email: Command[] = thread
     ? [
-        { label: "Archive", icon: "archive", key: k("archive"), group: "Email", run: () => act("archive") },
+        { label: "Archive", icon: "check", key: k("archive"), group: "Email", run: () => act("archive") },
         { label: "Delete", icon: "trash", key: k("trash"), group: "Email", run: () => act("trash") },
         {
           label: thread.unread ? "Mark as read" : "Mark as unread",
