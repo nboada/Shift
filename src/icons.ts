@@ -1,6 +1,7 @@
 // Tabler icons (the 300-weight webfont). Names in data (menus, palette, settings, file types) are kept as they were
 // written and mapped here, since several double as action ids ("trash", "archive", "tag").
 const TABLER: Record<string, string> = {
+  archive: "check",
   "arrow-bend-double-up-left": "arrow-back-up-double",
   "arrow-bend-up-left": "arrow-back-up",
   "arrow-bend-up-right": "arrow-forward-up",
