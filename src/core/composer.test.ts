@@ -100,6 +100,7 @@ function fakeView() {
       return { setMessage: () => {}, close: () => {}, open: true };
     },
     where: () => "in Gmail",
+    sendAt: () => {},
   };
   return {
     view,
@@ -568,7 +569,65 @@ test("editing a scheduled email puts it back on its schedule when closed", async
   const resumed = backend.of("schedule_send")[0].args;
   expect(resumed).toMatchObject({ draftId: "d7", sendAt });
   expect(resumed.draft.body).toBe("Hi, edited");
-  expect(ui.toasts.at(-1)?.msg).toMatch(/^Still scheduled for/);
+  expect(ui.toasts.at(-1)?.msg).toMatch(/^Scheduled for/);
+});
+
+test("a picked send time stays on the open email and is scheduled when it closes", async () => {
+  const at = new Date(Date.now() + 3_600_000);
+  const { backend, ui, compose } = setup();
+  await compose.write();
+  ui.type({ to: "ben@example.net", subject: "Later", body: "See you then" });
+  expect(await compose.setSendAt(at)).toBe(true);
+  expect(ui.isOpen()).toBe(true);
+  expect(backend.of("schedule_send")).toHaveLength(0);
+
+  ui.type({ body: "See you then, edited" });
+  await compose.close();
+  const [{ args }] = backend.of("schedule_send");
+  expect(args).toMatchObject({ sendAt: at.getTime() });
+  expect(args.draft.body).toBe("See you then, edited");
+  expect(ui.isOpen()).toBe(false);
+  expect(ui.toasts.at(-1)?.msg).toMatch(/^Scheduled for/);
+});
+
+test("Send with a send time set schedules it instead of sending now", async () => {
+  const { backend, ui, compose } = setup();
+  await compose.write();
+  ui.type({ to: "ben@example.net", subject: "Later", body: "Hi" });
+  await compose.setSendAt(new Date(Date.now() + 3_600_000));
+  await compose.send();
+  expect(backend.of("send")).toHaveLength(0);
+  expect(backend.of("schedule_send")).toHaveLength(1);
+});
+
+test("Send with a send time that has passed keeps the email open to pick another", async () => {
+  jest.useFakeTimers();
+  const { backend, ui, compose } = setup();
+  await compose.write();
+  ui.type({ to: "ben@example.net", subject: "Later", body: "Hi" });
+  await compose.setSendAt(new Date(Date.now() + 60_000));
+  jest.advanceTimersByTime(120_000);
+  await compose.send();
+  expect(ui.isOpen()).toBe(true);
+  expect(ui.errors.at(-1)).toMatch(/^That send time has passed/);
+  expect(backend.of("schedule_send")).toHaveLength(0);
+});
+
+test("clearing the send time closes the email as a draft, and a bad address keeps a timed one open", async () => {
+  const { backend, ui, compose } = setup();
+  await compose.write();
+  ui.type({ to: "ben@example.net", subject: "Later", body: "Hi there, a draft" });
+  compose.touch();
+  await compose.setSendAt(new Date(Date.now() + 3_600_000));
+  ui.type({ to: "not an address" });
+  await compose.close();
+  expect(ui.isOpen()).toBe(true);
+  expect(ui.errors.at(-1)).toMatch(/^Check this address/);
+
+  await compose.setSendAt(null);
+  await compose.close();
+  expect(backend.of("schedule_send")).toHaveLength(0);
+  expect(ui.kept).toHaveLength(1);
 });
 
 test("an AI reply gets each email's own words, not the quoted history under it", async () => {

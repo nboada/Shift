@@ -66,6 +66,8 @@ export type ComposeView = {
   confirm?(title: string, message: string, yes: string): Promise<boolean>;
   /** Where drafts are kept, for messages: "in Gmail" or "on your mail server". */
   where(): string;
+  /** When the open email is set to send (null: on Send), so it can show beside Send. */
+  sendAt?(at: number | null): void;
 };
 
 /** Picks the default signature from Settings → Composer, whatever the account. No address is spelled like this. */
@@ -283,7 +285,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
 
   /** Schedules an edited scheduled email again for the time it had (`resumeAt`). */
   const resume = (s: ComposeState, draft: unknown, f: Fields) =>
-    invoke("schedule_send", { account: s.account, draft, draftId: s.draftId, sendAt: s.resumeAt, ui: ui(s, f) });
+    invoke<number>("schedule_send", { account: s.account, draft, draftId: s.draftId, sendAt: s.resumeAt, ui: ui(s, f) });
 
   /** Resolves to the new composer, or nothing when the email already open stayed open (its draft couldn't be saved). */
   async function open(f: Fields = {}, opts: ComposeOptions = {}) {
@@ -315,6 +317,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     await view.show(f, s);
     // One reopened after a failed save was already written in: nothing in it was there to begin with.
     if (state !== s) return;
+    view.sendAt?.(s.resumeAt ?? null);
     if (!opts.touched) openedWith.set(s, fields());
     view.error("");
     view.status(s.draftId ? "Saved" : "");
@@ -341,9 +344,13 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     if (pendingInputs.has(s)) await pendingInputs.get(s);
     if (state !== s) return;
     discard ||= discardWhileClosing;
-    const keep = !discard && hasContent();
-    const draft = keep ? payload(s) : null;
     const f = fields();
+    if (!discard && s.resumeAt) {
+      const problem = recipientProblem(f);
+      if (problem) return view.error(`${problem}, or remove the send time to keep it as a draft.`);
+    }
+    const keep = !discard && (!!s.resumeAt || hasContent());
+    const draft = keep ? payload(s) : null;
     state = null;
     clearTimeout(timer);
     view.hide();
@@ -359,7 +366,17 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
         if (!s.resumeAt) return view.kept?.(f, s);
         if (s.resumeAt <= Date.now()) return void view.toast("Its send time passed while you edited, so it's in Drafts");
         return resume(s, draft, f).then(
-          () => void view.toast(`Still scheduled for ${formatWhen(new Date(s.resumeAt!))}`),
+          (id) =>
+            void view.toast(`Scheduled for ${formatWhen(new Date(s.resumeAt!))}`, {
+              action: {
+                label: "Undo",
+                run: () =>
+                  void invoke("reschedule", { account: s.account, id, sendAt: null }).then(
+                    () => open(f, { ...s, touched: true, resumeAt: null }),
+                    (err) => void view.toast(String(err), { kind: "error" }),
+                  ),
+              },
+            }),
           (err) => void view.toast(`Couldn't schedule it again, so it's in Drafts: ${err}`),
         );
       }
@@ -423,6 +440,11 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
 
   async function send() {
     const s = state;
+    // With a send time showing beside it, Send schedules it the way closing does.
+    if (s?.resumeAt && view.sendAt) {
+      if (s.resumeAt <= Date.now()) return view.error("That send time has passed. Pick a new one or remove it.");
+      return void (await close());
+    }
     if (!s || submitting.has(s)) return;
     submitting.add(s);
     await pendingInputs.get(s);
@@ -550,6 +572,24 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
       view.error(String(err));
       return false;
     }
+  }
+
+  /** Sets when the open email goes out, or clears it (null). It's scheduled when the composer closes, so it can still
+   *  be edited meanwhile. */
+  async function setSendAt(at: Date | null): Promise<boolean> {
+    const s = state;
+    if (!s) return false;
+    if (at) {
+      const problem = recipientProblem(fields());
+      if (problem) return (view.error(problem), false);
+      if (!(at.getTime() > Date.now())) return (view.error("Pick a time in the future"), false);
+      // Asked once, when it's first scheduled, not again on each change of time.
+      if (!s.resumeAt && (!(await readyToSend(s)) || state !== s)) return false;
+    }
+    s.resumeAt = at?.getTime() ?? null;
+    view.error("");
+    view.sendAt?.(s.resumeAt);
+    return true;
   }
 
   /** Adds files picked or dropped by the user, up to Gmail's limit. */
@@ -809,6 +849,7 @@ export function createComposer(mail: MailCore, view: ComposeView, invoke: Invoke
     setAccount,
     send,
     schedule,
+    setSendAt,
     addFiles,
     removeFile,
     attachFrom,

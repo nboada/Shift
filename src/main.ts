@@ -254,6 +254,13 @@ function rowActions(t: Thread) {
   }${button("trash", "Delete", "trash")}</span>`;
 }
 
+/** A Scheduled row's send time as a pill; its other states (sending, an error) stay as text. */
+function scheduledPill(t: Thread) {
+  const r = mail.mailbox === "SCHEDULED" ? mail.scheduledRows.get(t.id) : undefined;
+  if (!r || r.sending || r.error) return null;
+  return `<span class="send-at"><span class="send-at-time"><i class="ti ti-clock"></i><span>${esc(formatWhen(new Date(r.send_at)))}</span></span></span>`;
+}
+
 function threadRow(t: Thread) {
   const on = multiPicked() ? picked.has(t.id) : t.id === mail.selected;
   return `<li data-id="${esc(t.id)}" role="option" aria-selected="${on}" aria-label="${esc(`${t.unread ? "Unread, " : ""}${displayName(t.sender)}, ${t.subject || "(no subject)"}`)}" class="${t.unread ? "unread" : ""} ${on ? "selected" : ""}">
@@ -262,7 +269,7 @@ function threadRow(t: Thread) {
         <span class="from">${esc(displayName(t.sender) || "(no sender)")}${t.count > 1 ? `<em>${t.count}</em>` : ""}${t.starred ? '<i class="ti ti-pinned pin"></i>' : ""}</span>
         <span class="date">${shortDate(t.date)}</span>
         <span class="subject">${t.count > 1 ? `<em class="subject-count">${t.count}</em>` : ""}<span class="subject-text">${esc(t.subject || "(no subject)")}</span>${t.code ? codeChip(t.code) : ""}</span>
-        <span class="snippet">${esc(decodeEntities(t.snippet))}</span>${rowLabels(t)}
+        <span class="snippet">${scheduledPill(t) ?? esc(decodeEntities(t.snippet))}</span>${rowLabels(t)}
         ${mail.mailbox === "SCHEDULED" ? "" : rowActions(t)}
       </li>`;
 }
@@ -1563,6 +1570,7 @@ const currentFields = (): Fields => ({
 
 /** Takes the form out of the reader / window and parks it back in the (closed) dialog. */
 function detachComposer() {
+  showSendAt(null);
   const host = composeForm.closest(".compose-inline");
   if (composer.open) composer.close();
   composer.append(composeForm);
@@ -1676,6 +1684,7 @@ const compose = createComposer(mail, {
   error: composeError,
   files: renderComposeFiles,
   busy: (on) => (composeForm.querySelector<HTMLButtonElement>("button[type=submit]")!.disabled = on),
+  sendAt: showSendAt,
   kept: (fields, state) => {
     // Its conversation is open: show the saved draft there once the sync that follows the save brings it in.
     const thread = state.thread ?? state.context?.thread_id;
@@ -1796,7 +1805,21 @@ document.addEventListener("pointerdown", (e) => {
     closeLater();
 });
 
-const scheduleSend = (at: Date) => void compose.schedule(at).then((ok) => ok && closeLater());
+const scheduleSend = (at: Date) => void compose.setSendAt(at).then((ok) => ok && closeLater());
+
+/** The send time beside Send, as a pill: click it to change the time, × to send on Send again. */
+const sendAtPill = $("#send-at");
+function showSendAt(at: number | null) {
+  sendAtPill.hidden = !at;
+  if (at) sendAtPill.querySelector(".send-at-time span")!.textContent = formatWhen(new Date(at));
+  composeForm.querySelector(".send-label")!.textContent = at ? "Schedule" : "Send";
+  composeForm.querySelector(".send-btn .ti")!.className = at ? "ti ti-clock" : "ti ti-send";
+}
+sendAtPill.querySelector(".send-at-time")!.addEventListener("click", () => {
+  const at = compose.state?.resumeAt;
+  if (at) openLater(new Date(at));
+});
+sendAtPill.querySelector(".send-at-clear")!.addEventListener("click", () => void compose.setSendAt(null));
 
 $("#send-later").addEventListener("click", async () => {
   const times = quickTimes(new Date(), settings.scheduling);

@@ -189,8 +189,12 @@
               <button type="button" class="primary later-go">Schedule</button>
             </div>
           </div>
+          <span class="send-at" id="send-at" hidden>
+            <button type="button" class="send-at-time" data-tip="Change the send time"><i class="ti ti-clock"></i><span></span></button>
+            <button type="button" class="send-at-clear" data-tip="Don't schedule" aria-label="Don't schedule"><i class="ti ti-x"></i></button>
+          </span>
           <button type="button" class="icon" id="send-later" data-tip="Send later"><i class="ti ti-clock"></i></button>
-          <button type="submit" class="primary send-btn"><i class="ti ti-send"></i> Send <kbd>⌘↩</kbd></button>
+          <button type="submit" class="primary send-btn"><i class="ti ti-send"></i> <span class="send-label">Send</span> <kbd>⌘↩</kbd></button>
         </footer>
       </form>
     </dialog>
