@@ -180,6 +180,8 @@ async fn anthropic(
         .header("anthropic-version", "2026-10-21");
     // On models whose safety classifiers can decline, let the API retry a declined request on a fallback model.
     if [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-opus-5",
@@ -194,6 +196,9 @@ async fn anthropic(
     let v = send(req.json(&body)).await?;
     match v["stop_reason"].as_str() {
         Some("refusal") => bail!("The AI model declined this request"),
+        Some("schema_enforcement_failed") => {
+            bail!("The AI's answer came back in the wrong format; try again")
+        }
         Some("max_tokens") if schema.is_some() => {
             bail!("The AI's answer was cut off; try fewer emails at once")
         }

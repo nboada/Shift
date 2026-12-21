@@ -84,7 +84,7 @@ export const DEFAULTS = {
   mcp: { enabled: false },
   ai: {
     provider: "anthropic",
-    model: "claude-sonnet-5-5",
+    model: "claude-sonnet-5-6",
     customModel: "",
     baseUrl: "",
     autoLabel: false,
@@ -259,7 +259,14 @@ export const AI_PROVIDERS: Provider[] = [
     name: "Anthropic (Claude)",
     needsKey: true,
     keyUrl: "https://console.anthropic.com/settings/keys",
-    models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
+    models: [
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
+      "claude-haiku-5-5",
+      "claude-fable-5-2",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+    ],
   },
   {
     id: "openai",
