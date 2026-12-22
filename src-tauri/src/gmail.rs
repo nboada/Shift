@@ -626,6 +626,10 @@ impl Gmail<'_> {
     }
 
     pub async fn modify(&self, thread: &str, add: &[String], remove: &[String]) -> Result<()> {
+        // Gmail refuses a change with no labels (400).
+        if add.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
         let _: Value = self
             .post(
                 &format!("/threads/{thread}/modify"),
@@ -666,6 +670,9 @@ impl Gmail<'_> {
 
     /// One call per 1000 messages, against one call per thread for `modify`.
     pub async fn batch_modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<()> {
+        if add.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
         for chunk in ids.chunks(1000) {
             let _: Value = self
                 .post(
