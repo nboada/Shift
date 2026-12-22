@@ -231,6 +231,26 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_label_change_is_never_sent() {
+        run(async {
+            let fake = start(|_, _| ok(serde_json::json!({})));
+            let http = reqwest::Client::new();
+            let g = Gmail {
+                http: &http,
+                token: "t",
+            };
+            // Undoing the delete of a conversation that wasn't in the Inbox.
+            crate::apply_remote(&g, "t1", &[], &["TRASH".into()], false)
+                .await
+                .unwrap();
+            g.modify("t1", &[], &[]).await.unwrap();
+            g.batch_modify(&["m1".into()], &[], &[]).await.unwrap();
+            let paths: Vec<String> = fake.requests().into_iter().map(|r| r.path).collect();
+            assert_eq!(paths, ["/gmail/v1/users/me/threads/t1/untrash"]);
+        });
+    }
+
+    #[test]
     fn batch_modify_sends_a_thousand_messages_per_call() {
         run(async {
             let fake = start(|_, _| (204, String::new()));
